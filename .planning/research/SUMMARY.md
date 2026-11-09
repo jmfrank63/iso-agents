@@ -148,8 +148,8 @@ Phases with standard patterns (skip research-phase only after Phase 1 pins the t
 ## Sources
 
 ### Primary (HIGH confidence for source-level contract facts; not interoperability)
-- T3 Code `v0.1.7` release and `packages/contracts/src/environment.ts`, `environmentHttp.ts`, `auth.ts` — candidate protocol v2, descriptor, routes, and auth schemas.
-- T3 Code source snapshot `c6ca6056309904f89b90b6055d797973be0a0939` — RPC client/session, server auth/WebSocket, project/filesystem contracts, provider registration and UI behavior.
+- T3 Code `v0.1.7` release — [Environment descriptor contract](https://github.com/pingdotgg/t3code/blob/v0.1.7/packages/contracts/src/environment.ts), [HTTP contract](https://github.com/pingdotgg/t3code/blob/v0.1.7/packages/contracts/src/environmentHttp.ts), and [auth contract](https://github.com/pingdotgg/t3code/blob/v0.1.7/packages/contracts/src/auth.ts) for protocol, routes, and auth schemas.
+- T3 Code v0.1.7 client and server sources — RPC client/session, server auth/WebSocket, project/filesystem contracts, provider registration, and UI behavior.
 - Cloudflare Workers, WebSockets, Durable Objects, local development, Node compatibility, and limits documentation — runtime constraints and local-vs-deployed distinctions.
 
 ### Secondary (MEDIUM confidence)
