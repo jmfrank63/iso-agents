@@ -3,10 +3,10 @@ gsd_state_version: "1.0"
 milestone: v12
 milestone_name: T3 Environment integration
 current_phase_name: T3 Client Compatibility Gate & Discovery
-status: planning
-last_updated: "2026-11-09T08:03:00Z"
+status: blocked
+last_updated: "2026-11-09T08:15:00Z"
 last_activity: 2026-11-09
-last_activity_desc: v12 roadmap created; actual-client compatibility gate is next
+last_activity_desc: Phase 11 blocked because the pinned T3 client cannot run securely on this host
 progress:
   total_phases: 4
   completed_phases: 0
@@ -22,15 +22,15 @@ progress:
 See: [PROJECT.md](PROJECT.md) (updated 2026-11-09)
 
 **Core value:** The full agent loop—generate → type-check in-isolate → execute in-sandbox → feed errors back → fix—runs end-to-end inside workerd with observable per-step timings.
-**Current focus:** Phase 11 — T3 Client Compatibility Gate & Discovery.
+**Current focus:** Phase 11 — T3 Client Compatibility Gate & Discovery (blocked).
 **Milestone:** v12 — T3 Environment integration.
 
 ## Current Position
 
 Phase: 11 of 14 (T3 Client Compatibility Gate & Discovery)
 Plan: —
-Status: Ready to plan; actual T3 client compatibility is a hard prerequisite to implementation.
-Last activity: 2026-11-09 — v12 roadmap and requirement traceability created.
+Status: Blocked before planning; actual T3 client compatibility is a hard prerequisite to implementation.
+Last activity: 2026-11-09 — pinned T3 Code v0.1.7 release verified, but the client could not be launched securely on this host.
 
 Progress: [░░░░░░░░░░] 0%
 
@@ -53,8 +53,14 @@ None yet.
 
 ### Blockers/Concerns
 
-- Phase 11 requires access to a runnable actual T3 Code client/build for the exact compatibility gate. If unavailable, block adapter implementation and Phases 12–14; a local mock is not a substitute.
+- Phase 11 requires a securely runnable actual T3 Code client/build for the exact compatibility gate. The host is Linux aarch64 without a display/Xvfb; Chromium cannot initialize its sandbox because unprivileged user namespaces are disabled and the extracted SUID helper is not root-owned/setuid. Do not use `--no-sandbox` or alter system privileges. Adapter implementation and Phases 12–14 remain blocked; a local mock is not a substitute.
 - Verifying configured OpenAI-compatible provider execution requires a valid user-supplied provider credential. If absent, mark that requirement blocked/unverified rather than passed.
+
+### Needs Human
+
+| Phase | State | Resume |
+|-------|-------|--------|
+| 11 | needs_human | Run pinned T3 Code v0.1.7 on a display-enabled host with its Chromium sandbox working, verify real discovery against workerd, then resume `/gsd-autonomous --from 11` |
 
 ## Deferred Items
 
@@ -65,5 +71,5 @@ None yet.
 ## Session Continuity
 
 Last session: 2026-11-09
-Stopped at: Roadmap and v12 traceability are ready; Phase 11 is the next planning step, subject to actual T3 client access.
+Stopped at: Phase 11 compatibility gate; the pinned client release is available but cannot launch securely on this host.
 Resume file: None

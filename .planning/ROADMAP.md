@@ -36,6 +36,7 @@ v12 makes the existing stateless workerd agent available as an actual native T3 
 **Plans**: TBD
 **Research flag**: yes — exact T3 app/build and client-to-environment compatibility remain unverified.
 **External prerequisites / blocker**: A runnable actual T3 Code client/build that can connect directly to local workerd is required. If it is unavailable, record the missing build/access and block implementation rather than inferring compatibility from mutable upstream sources or local fixtures.
+**Current status**: Blocked (2026-11-09). The pinned v0.1.7 ARM64 release was verified, but this host cannot launch the actual Electron client securely: it has no display/Xvfb, unprivileged user namespaces are disabled, and the extracted sandbox helper is not root-owned/setuid. No T3 compatibility or discovery claim is made. See [Phase 11 context](phases/11-t3-client-compatibility-gate-discovery/11-CONTEXT.md).
 
 ### Phase 12: Pairing, Auth & Truthful Native Transport
 **Goal**: Let the pinned T3 client pair with the Environment and establish scoped authenticated HTTP and WebSocket RPC sessions without expanding the Worker execution or capability boundary.
@@ -86,7 +87,7 @@ v12 makes the existing stateless workerd agent available as an actual native T3 
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
-| 11. T3 Client Compatibility Gate & Discovery | 0/TBD | Not started | - |
+| 11. T3 Client Compatibility Gate & Discovery | 0/TBD | Blocked | 2026-11-09 |
 | 12. Pairing, Auth & Truthful Native Transport | 0/TBD | Not started | - |
 | 13. T3 Task Flow & Provider Instances | 0/TBD | Not started | - |
 | 14. Dual-Environment T3 Acceptance | 0/TBD | Not started | - |
