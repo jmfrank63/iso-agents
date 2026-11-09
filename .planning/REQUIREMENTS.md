@@ -149,19 +149,19 @@ Which phases cover which requirements. Updated during roadmap creation.
 | FORK-01 | Phase 7 — tsc-rs fork: multi-run held instances | Done |
 | FORK-02 | Phase 7 — tsc-rs fork: multi-run held instances | Done |
 | FORK-03 | Phase 7 — tsc-rs fork: multi-run held instances | Done |
-| T3ENV-01 | To be mapped | Pending |
-| T3ENV-02 | To be mapped | Pending |
-| T3ENV-03 | To be mapped | Pending |
-| T3ENV-04 | To be mapped | Pending |
-| T3ENV-05 | To be mapped | Pending |
-| PROV-01 | To be mapped | Pending |
-| PROV-02 | To be mapped | Pending |
-| DEMO-01 | To be mapped | Pending |
+| T3ENV-01 | Phase 11 — T3 Client Compatibility Gate & Discovery | Pending |
+| T3ENV-02 | Phase 12 — Pairing, Auth & Truthful Native Transport | Pending |
+| T3ENV-03 | Phase 13 — T3 Task Flow & Provider Instances | Pending |
+| T3ENV-04 | Phase 14 — Dual-Environment T3 Acceptance | Pending |
+| T3ENV-05 | Phase 12 — Pairing, Auth & Truthful Native Transport | Pending |
+| PROV-01 | Phase 13 — T3 Task Flow & Provider Instances | Pending |
+| PROV-02 | Phase 13 — T3 Task Flow & Provider Instances | Pending |
+| DEMO-01 | Phase 14 — Dual-Environment T3 Acceptance | Pending |
 
 **Coverage:**
-- v1 requirements: 21
-- Mapped to phases: 21
-- Unmapped: 0 ✅
+- v1 requirements: 21 mapped (Phases 1–4) — 0 unmapped
+- v12 requirements: 8 mapped (Phases 11–14) — 0 unmapped ✅
+- Each v12 requirement maps to exactly one phase.
 
 > Note: the initialized count said 19; corrected during roadmap creation — the original tally omitted OBS-01 and OBS-02 (3 RUN + 5 CORE + 4 TYPE + 4 SAND + 3 LLM + 2 OBS = 21).
 

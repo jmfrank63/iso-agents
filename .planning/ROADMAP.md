@@ -1,111 +1,92 @@
 # Roadmap: iso-agents
 
-**Project:** iso-agents (see [PROJECT.md](PROJECT.md))
-**Milestone:** v1
-**Defined:** 2026-10-11
-**Project code:** ISO
-**Granularity:** coarse — 4 phases, 1–3 execution plans each
-**Requirements source:** [REQUIREMENTS.md](REQUIREMENTS.md) — 21 v1 requirements, 100% mapped
+## Milestones
+
+- ✅ **v1 — Core agent loop** — Phases 1–4 (completed; details retained in project history)
+- ✅ **v2 — tsc-rs and agent shell** — Phase 5 (completed)
+- ✅ **v11 — Workerd hardening** — Phases 1–10 completed; phase artifacts archived in [milestones/v11-phases/](milestones/v11-phases/)
+- 🚧 **v12 — T3 Environment integration** — Phases 11–14 (in progress)
 
 ## Overview
 
-iso-agents proves one claim: the full agent loop — generate → type-check in-isolate → execute in-sandbox → feed errors back → fix — runs end-to-end inside a workerd isolate under `wrangler dev`, observable over HTTP with per-step timings. The roadmap is a strict dependency chain (registry → type-check → sandbox → loop → inspection) in which both high-risk integrations are spiked before anything composes on them: Phase 1 stands up the worker scaffold, build gates, and route skeleton (risk-free); Phase 2 builds the thesis itself — real TypeScript diagnostics inside the isolate via a fully in-memory compiler host — and consumes the research-flagged typescript pin spike (pure-JS `6.0.3` vs `~5.9.3`, never native 7.x); Phase 3 builds the only legal execution path under workerd's no-eval rules — a QuickJS-WASM sandbox whose guardrails (deadline, memory, single-use contexts) exist before the loop ever runs; Phase 4 composes everything into the agent loop behind pluggable LLM providers (deterministic broken-first mock by default, zero API keys) and consolidates observability — per-step timings are woven in from their first touch in Phases 2–3, culminating in the `/typecheck` N-run benchmark stats and the run-inspection endpoints. Every phase is independently curl-verifiable under `wrangler dev`; execution plans per phase are created by `/gsd-plan-phase`.
+v12 makes the existing stateless workerd agent available as an actual native T3 Environment: discoverable by a pinned T3 Code client, authenticated over its supported HTTP and WebSocket protocol, able to run one real T3 project/thread/task flow, and configurable with multiple supported provider instances through the T3-facing path. The milestone ends only when two independently identified workerd-backed environments are connected concurrently in the actual T3 app, each runs a task, provider configuration is exercised, and evidence is captured from that app. T3 research is explicitly **LOW confidence and unverified against a live client**; therefore all adapter implementation is gated on first pinning and validating the exact runnable T3 client build and its protocol behavior. A contract fixture or local mock can support development but cannot clear the compatibility gate or count as acceptance.
+
+**Constraints:** Keep execution in local `wrangler dev` / real workerd, retain the QuickJS-WASM guest boundary and no-host-`eval` invariant, and require no paid Cloudflare services. Do not substitute MCP, the existing REST routes, a locally invented protocol client, or a fake HTML dashboard for the native T3 application. Do not advertise filesystem, shell, Git, worktree, persistence, or lifecycle features that are not implemented. T3 Connect/public deployment and Cloudflare Durable Objects/KV are outside this local milestone.
+
+**Granularity:** coarse — 4 phases. **Requirements:** all 8 v12 requirements map once below; plans are TBD until phase planning.
 
 ## Phases
 
-### Phase 1: Worker scaffold + health endpoint
+- [ ] **Phase 11: T3 Client Compatibility Gate & Discovery** - Pin and verify the actual target client/protocol before T3 adapter implementation; deliver real descriptor discovery and stable identity.
+- [ ] **Phase 12: Pairing, Auth & Truthful Native Transport** - Establish authenticated T3 HTTP/WebSocket sessions and expose only safe, implemented capabilities.
+- [ ] **Phase 13: T3 Task Flow & Provider Instances** - Run the supported workerd task flow and add/configure multiple providers through the actual T3-facing path.
+- [ ] **Phase 14: Dual-Environment T3 Acceptance** - Connect two distinct workerd environments concurrently in T3 and capture real end-to-end evidence.
 
-**Goal:** A TypeScript Cloudflare Worker that builds clean and runs under real workerd via `wrangler dev` (no Cloudflare account or API tokens), with the four-route URL-switch skeleton, structured JSON error envelope, and the in-memory run registry + status model that every later phase composes on. Build tooling gates (tsc, no Node builtins in the bundle) are in place from day one.
+## Phase Details
 
-**Requirements:** RUN-01, RUN-02, RUN-03
+### Phase 11: T3 Client Compatibility Gate & Discovery
+**Goal**: Prove compatibility with the exact runnable T3 Code client before protocol implementation begins, then make a workerd-backed Environment discoverable with a stable identity and truthful versioned descriptor.
+**Depends on**: Phase 10 (v11 complete; artifacts archived)
+**Requirements**: T3ENV-01
+**Success Criteria** (what must be TRUE):
+  1. Before any T3 adapter implementation begins, the runnable T3 Code app/build and source revision are pinned, the exact Environment/orchestration protocol version is recorded, and its actual descriptor, startup, and required transport behavior are verified from that build. Research's T3 Code v0.1.7 / protocol 2 is only a candidate until this check succeeds.
+  2. The actual T3 client independently discovers and accepts each configured workerd-backed Environment through the supported versioned descriptor; each descriptor carries its own stable environment ID and label, the pinned protocol version, and only truthful capabilities. A curl check or locally written mock client alone does not pass.
+  3. Repeated discovery and a local Worker restart preserve each configured Environment identity, and the two configured IDs remain distinct; isolate-generated diagnostic IDs are not presented as Environment IDs.
+  4. If the actual app/build or its compatibility cannot be verified, this phase is marked **Blocked**, Phase 11 implementation stops at the gate, and Phases 12–14 do not start; no protocol mock is treated as a pass.
+**Plans**: TBD
+**Research flag**: yes — exact T3 app/build and client-to-environment compatibility remain unverified.
+**External prerequisites / blocker**: A runnable actual T3 Code client/build that can connect directly to local workerd is required. If it is unavailable, record the missing build/access and block implementation rather than inferring compatibility from mutable upstream sources or local fixtures.
 
-**Success Criteria:**
-1. `wrangler dev` boots the worker under real workerd with no Cloudflare account or API tokens, and `GET /healthz` returns 200 JSON with runtime identity: workerd version, compatibility date, typechecker and sandbox identities, and isolate `instanceId`.
-2. TypeScript build passes and the worker bundle is clean — a dry-run bundle gate proves zero Node builtins in the bundle.
-3. All four routes are registered (`POST /agent/run`, `GET /healthz`, `GET /agent/run/:id`, `POST /typecheck`); not-yet-implemented routes return the structured JSON error envelope rather than crashing or hanging.
-4. The in-memory run registry is live (ids via `crypto.randomUUID()`, status enum defined) — `GET /agent/run/:id` for an unknown id already returns the honest structured 404.
+### Phase 12: Pairing, Auth & Truthful Native Transport
+**Goal**: Let the pinned T3 client pair with the Environment and establish scoped authenticated HTTP and WebSocket RPC sessions without expanding the Worker execution or capability boundary.
+**Depends on**: Phase 11
+**Requirements**: T3ENV-02, T3ENV-05
+**Success Criteria** (what must be TRUE):
+  1. A user completes the pinned client's real pairing/session flow and can make an authorized HTTP request with the scope granted to that Environment; invalid, expired, or out-of-scope credentials are rejected.
+  2. The same client completes its authenticated WebSocket RPC startup sequence and can exchange a supported request/response; an HTTP 101 response or a local protocol fixture alone is not evidence of RPC compatibility.
+  3. Descriptors, ordinary responses/settings, transcripts, and logs contain no pairing credentials, session tokens, or provider secrets; unsupported filesystem, shell, Git, worktree, persistence, and lifecycle operations are absent or rejected.
+  4. Guest code continues to execute only in the existing QuickJS-WASM boundary, with no host `eval`/`new Function` or host execution path introduced.
+**Plans**: TBD
+**Research flag**: yes — confirm the pinned client's pairing/session, WebSocket ticket, authorization, and reconnect behavior.
+**External prerequisites / blocker**: Requires Phase 11's runnable pinned T3 client and successful compatibility gate. Keep the demo local; no paid Cloudflare account, production deployment, or T3 Connect relay is assumed.
 
-**Plans:** to be created by /gsd-plan-phase
+### Phase 13: T3 Task Flow & Provider Instances
+**Goal**: Give a T3 user one honest native project/thread/task path into the existing agent loop and a genuine T3-facing way to add, configure, select, and remove multiple supported provider instances.
+**Depends on**: Phase 12
+**Requirements**: T3ENV-03, PROV-01, PROV-02
+**Success Criteria** (what must be TRUE):
+  1. From the actual T3 client, a user can select the supported project/thread/task flow, submit a task, and see the Worker's real terminal status and transcript; the task is not a REST-only or mock-client demonstration.
+  2. Through the actual T3-facing provider flow, a user can add, configure, select, and remove multiple explicitly supported provider instances, and the selected instance reaches the corresponding Environment's `LlmProvider` seam for that run.
+  3. The deterministic mock remains the credential-free default. Configured OpenAI-compatible provider instances make a real bounded provider call when valid user credentials are available; missing credentials are reported as blocked/unverified, not represented by a mock success.
+  4. Provider credentials remain secret across T3 settings, Environment responses, logs, and transcripts, and one Environment's provider selection/configuration cannot affect another Environment.
+  5. The supported project/task path makes no claim that the request-scoped VFS is a durable project checkout and exposes no unsupported filesystem or host-shell capabilities.
+**Plans**: TBD
+**Research flag**: yes — T3 provider-driver/extension registration and secret/configuration handoff must be verified against the pinned client.
+**UI hint**: yes
+**External prerequisites / blocker**: Provider addition must use a supported actual T3-facing driver/extension and UI flow; if the pinned app requires a client-side driver or source integration, that work is in scope. A fake local dashboard or Worker-only environment-variable setting is not a substitute. A valid OpenAI-compatible API credential is required to verify real-provider execution; without it, PROV-02 remains unverified.
 
-### Phase 2: In-isolate type-check core
+### Phase 14: Dual-Environment T3 Acceptance
+**Goal**: Demonstrate the complete native integration with two separately configured workerd-backed Environments connected at the same time in the actual T3 client.
+**Depends on**: Phase 13
+**Requirements**: T3ENV-04, DEMO-01
+**Success Criteria** (what must be TRUE):
+  1. The actual T3 client shows two concurrently connected workerd-backed Environments with distinct stable IDs and labels; each routes to its own local Worker and keeps supported provider and any virtual/request-scoped project state isolated, without claiming durable workspace persistence.
+  2. A user can run one task on each Environment through T3 and observe the correct Environment's real status/transcript and selected provider behavior, with no cross-instance state or provider leakage.
+  3. A repeatable local end-to-end verification exercises both connections and the provider-configuration path using actual T3, local `wrangler dev` workerd, and no paid Cloudflare services; mock clients remain supplementary tests only.
+  4. A screenshot captured from the actual T3 application's UI records the two connected Environments and the provider/task demonstration; a Worker-only page, hand-authored HTML, or fabricated UI screenshot does not count.
+  5. The accepted run preserves the no-host-eval/QuickJS-WASM boundary and makes no production deployment or unsupported capability claim.
+**Plans**: TBD
+**Research flag**: yes — actual T3 UI access and dual-instance behavior are unverified and must be tested end to end.
+**UI hint**: yes
+**External prerequisites / blocker**: Requires an accessible runnable pinned T3 app, any supported T3 provider-driver integration from Phase 13, and (for the real OpenAI-compatible leg) a user-supplied valid API credential. Missing prerequisites mean the affected acceptance remains blocked/unverified; screenshots from mocks or a substitute UI cannot pass.
 
-**Goal:** Real TypeScript diagnostics produced entirely inside the isolate with zero host filesystem access — the riskiest integration, spiked first: the in-workerd build spike decides the typescript pin (research conflict: `6.0.3` per STACK vs `~5.9.3` per PITFALLS; both agree 7.x native tsgo is forbidden) and whether `nodejs_compat`/compat-date interacts with typescript's Node sys detection. Builds the in-memory VFS, a fully hand-rolled CompilerHost (never `ts.sys`/`ts.createCompilerHost`), lib `.d.ts` inlined as bundled text, the `Typechecker` interface (tsc-rs seam), and the timing-fidelity foundation.
+## Progress
 
-**Requirements:** TYPE-01, TYPE-02, TYPE-04
+**Execution Order:** Phase 11 compatibility gate → Phase 12 authenticated Environment → Phase 13 task/provider flow → Phase 14 actual dual-instance acceptance. A failed or unavailable Phase 11 gate blocks all later implementation.
 
-**Success Criteria:**
-1. The pin decision is made by the spike and locked in `package.json` with recorded rationale; a boot-time identity assert fails loudly on an accidental upgrade to native TS, and `/healthz` reports the pinned TS version.
-2. A curl-able check path (early `POST /typecheck`, single-run wall-ms; N-run stats land in Phase 4) returns structured diagnostics `{code, message, file, line}` for posted snippets — produced by the in-memory VFS + hand-rolled CompilerHost with lib `.d.ts` strings bundled as text, provably touching no host filesystem.
-3. A second trivial `Typechecker` implementation (transpile-only/noop) is selectable, proving the interface is a genuine seam for a future tsc-rs WASM drop-in.
-4. The timing-fidelity micro-test demonstrates measured type-check ms is non-zero for real checks under the dual-clock strategy (`performance.now()` + `Date.now()`), with lib SourceFiles memoized to bound 128 MB isolate churn — the foundation OBS-01 builds on.
-
-**Plans:** to be created by /gsd-plan-phase
-
-### Phase 3: QuickJS-WASM sandbox executor
-
-**Goal:** Generated JS executes safely inside QuickJS-WASM in the same isolate — the second-riskiest integration, with the variant-loading spike (singlefile-embed vs `import wasm + newVariant({wasmModule})`), and every guardrail in place before the agent loop's first real run (research hard requirement: a `while(true)` guest without limits hangs `wrangler dev` unrecoverably). Includes the transpile step feeding the sandbox, fresh single-use contexts, counter-based interrupt deadline, memory + stack limits, console shim, and the in-sandbox assertion harness.
-
-**Requirements:** SAND-01, SAND-02, SAND-03, SAND-04
-
-**Success Criteria:**
-1. A `while(true){}` guest returns a structured timeout result via the counter-based interrupt + deadline (since `Date.now()` freezes during sync guest execution) — `wrangler dev` never hangs.
-2. Memory limit and max stack size are enforced; a crashed or stack-overflowing guest cannot poison the next execution — fresh single-use context per run, dispose discipline in `finally`.
-3. Guest console output is captured and returned; guest code cannot reach host state, fetch, or the VFS — zero host functions exposed except injected `console`/`assert`.
-4. A CI/grep gate proves no host `eval`/`new Function` anywhere in the shipped worker — QuickJS-WASM is the only execution path.
-5. The in-sandbox assertion harness returns structured `{name, pass, error}` results for spec assertions, and transpiled TS guest source executes end-to-end.
-
-**Plans:** to be created by /gsd-plan-phase
-
-### Phase 4: Agent loop + LLM + observability
-
-**Goal:** The core value demonstration: compose the type-checker and sandbox behind pluggable LLM providers into the request-scoped agent loop — `POST /agent/run` runs generate → type-check → transpile → sandbox → assert → fix to green or a distinct guardrail, with the transcript captured from iteration 1 and per-step timings woven in (already seeded in Phases 2–3). The final consolidating plan completes the observability surface: `/typecheck` N-run benchmark stats and the `GET /agent/run/:id` run store.
-
-**Requirements:** CORE-01, CORE-02, CORE-03, CORE-04, CORE-05, LLM-01, LLM-02, LLM-03, TYPE-03, OBS-01, OBS-02
-
-**Success Criteria:**
-1. `curl -X POST /agent/run` with `{task, spec}` runs the full loop with the default deterministic mock provider — zero API keys; the mock is stateful and deliberately imperfect (broken first response with markdown fences → error-driven fixes), demonstrable by `iterations >= 2` on the bundled fixture.
-2. Type errors gate execution — a failing type-check skips the sandbox and feeds diagnostics straight back to the LLM — and the run terminates with a distinct status (`success`, `max_iterations`, `deadline`, `llm_error`).
-3. The response carries the full transcript: per-iteration LLM output, written files, type diagnostics, sandbox stdout/result, assertion results, and failure-feedback text.
-4. `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_MODEL` env vars activate the OpenAI-compatible provider with no code changes, and every step's wall-clock duration (LLM ms, type-check ms, transpile ms, sandbox ms, total ms) is in the response and stored with the run.
-5. `POST /typecheck` type-checks a posted snippet N times and returns per-run latency stats (min/median/mean ms) — the tsc-rs benchmark hook — and `GET /agent/run/:id` returns the stored run (transcript + timings + status) with an honest 404 for unknown ids.
-
-**Plans:** to be created by /gsd-plan-phase
-
-## Milestone: v1 — definition of done
-
-v1 is done when the core value is demonstrable end-to-end with curl, no API keys, under `wrangler dev`:
-
-1. `GET /healthz` reports full runtime identity; the worker runs under real workerd with no Cloudflare account (RUN-01, RUN-02) and a clean, builtin-free bundle (RUN-03).
-2. `POST /typecheck` returns real in-isolate diagnostics and N-run latency stats — the quantitative tsc-rs hook (TYPE-01..04).
-3. `POST /agent/run` with the mock LLM runs the full loop to green or a distinct guardrail status, returning transcript + per-step timings (CORE-01..05, LLM-01, LLM-02, OBS-01).
-4. `GET /agent/run/:id` replays a stored run, and env vars swap in the OpenAI-compatible provider with zero code changes (OBS-02, LLM-03).
-5. All execution is sandboxed inside QuickJS-WASM with guardrails proven before the loop, and no host eval exists anywhere (SAND-01..04).
-6. All 21 v1 requirements validated and moved to PROJECT.md "Validated"; tsc-rs seam and its native-only/no-WASM constraint documented at the `Typechecker` interface.
-
-**The demonstration:** one curl to `POST /agent/run` returns, in seconds, a transcript in which a deliberately broken mock first draft fails type-check, receives structured diagnostics, fixes itself, and passes all spec assertions in the sandbox — with `typecheckMs` measured per iteration, and `POST /typecheck` stats proving the check is cheap enough to run N times per request. That is the entire thesis.
-
----
-
-# Milestone v2 — the video's stack on workerd (defined 2026-10-13)
-
-**Goal:** close the gap to the tsc-rs video's story: use the real Rust compiler (host-side,
-measured against the in-isolate checker) and make the isolate directly agent-drivable via a
-shell-style tool protocol.
-
-## Phases
-
-### Phase 5: tsc-rs integration + agent shell runtime
-Goal: bench the native tsc-rs binary against the in-isolate checker on identical guests and
-expose POST /agent/shell (ls/cat/write/rm/run/typecheck) so external agent harnesses (T3-style)
-drive the isolate over HTTP, one stateless call per tool.
-Requirements: TSCRS-01, TSCRS-02, SHELL-01, SHELL-02, SHELL-03
-Success criteria:
-1. `npm run bench:tsc-rs` runs the native tsc-rs binary on >=5 guest snippets and prints a
-   table (tsc-rs ms vs in-isolate ms per snippet); results committed to README.
-2. README "Why" section documents the video mapping: tsc-rs native today (host/agent side),
-   Typechecker interface = drop-in seam when WASM lands.
-3. POST /agent/shell executes a scripted session: write file -> typecheck (diagnostics on
-   error) -> run (sandbox) -> cat/ls/rm roundtrip, all over HTTP in one call.
-4. Shell ops are guardrailed: run/typecheck inherit sandbox deadline + typecheck gate
-   semantics; no host eval; per-request VFS.
-5. Full gate chain green (check / 27+ vitest / no-host-eval / bundle floor / 4 live harnesses).
+| Phase | Plans Complete | Status | Completed |
+|-------|----------------|--------|-----------|
+| 11. T3 Client Compatibility Gate & Discovery | 0/TBD | Not started | - |
+| 12. Pairing, Auth & Truthful Native Transport | 0/TBD | Not started | - |
+| 13. T3 Task Flow & Provider Instances | 0/TBD | Not started | - |
+| 14. Dual-Environment T3 Acceptance | 0/TBD | Not started | - |
