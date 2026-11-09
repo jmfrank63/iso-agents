@@ -81,15 +81,35 @@ Deferred to future release. Tracked but not in current roadmap.
 - [x] **FORK-02**: Held-instance checker: a lazy singleton `WebAssembly.Instance` per isolate serves many `ts_run` calls through the fork's version flow — recycled after 50 runs (`TSCHECKER_WASM_RECYCLE_AFTER` override) and on ANY throw (a WasiExit there is the panic-hook exit; normal exits 0/2 — 2 = diagnostics found, NOT an error — arrive as ts_run's return value); host-side mtime stamping (per-write monotonic `mtimeNs` in memfs, held fs keyed to the instance) so changed files re-parse; same diagnostic parity fixtures (TS2322 @1:7 / 2:9 / clean / lib-heavy)
 - [x] **FORK-03**: Bench + gates: `npm run bench:tsc-rs` reports "wasm (fresh)" (a `TSCHECKER_WASM_RECYCLE_AFTER:1` boot = fresh instance per run) and "wasm (held)" (default boot = one instance per isolate) side by side with REAL run numbers committed to docs/benchmarks.md + README; the live harness proves reuse (same instanceGen across requests, warm < first run) and the recycle path (scheduled boundary at threshold 2 + recycle-on-error → next check correct); full chain green in both TSCHECKER modes
 
+## Milestone v12 Requirements (defined 2026-11-09)
+
+### Native T3 Environment
+
+- [ ] **T3ENV-01**: T3 Code discovers each isolate-backed Environment through the supported versioned descriptor, with an explicit stable environment ID, label, protocol version, and only truthful capabilities.
+- [ ] **T3ENV-02**: A T3 client can pair and establish scoped, authenticated HTTP and WebSocket sessions with an Environment using the pinned T3 protocol; credentials are not exposed in descriptors, logs, or ordinary responses.
+- [ ] **T3ENV-03**: A T3 client can complete one supported project/thread/task flow that invokes the existing workerd agent loop and reports its real status and transcript.
+- [ ] **T3ENV-04**: Two independently configured workerd-backed Environments connect to the same T3 client concurrently, retain distinct stable identities, and do not share provider or workspace state.
+- [ ] **T3ENV-05**: The Environment advertises no unsupported filesystem, shell, Git, worktree, persistence, or lifecycle features; the existing QuickJS-WASM boundary and no-host-eval invariant remain enforced.
+
+### Provider Configuration
+
+- [ ] **PROV-01**: Users can add, configure, select, and remove multiple supported LLM provider instances through the T3-facing flow, and selection reaches the corresponding Environment's `LlmProvider` seam.
+- [ ] **PROV-02**: The deterministic mock remains the credential-free default, and configured OpenAI-compatible providers work without exposing API keys in descriptors, logs, transcripts, or ordinary settings responses.
+
+### Demonstration
+
+- [ ] **DEMO-01**: A local end-to-end verification connects both Environments to an actual T3 Code client, exercises provider configuration and one task on each Environment, and captures a screenshot of that T3 client state without requiring paid Cloudflare services.
+
 ## Out of Scope
 
 Explicitly excluded. Documented to prevent scope creep.
 
 | Feature | Reason |
 |---------|--------|
-| Durable Objects / KV / Queues persistence | Prototype observes runs within a request; isolate memory suffices |
-| Production deployment to Cloudflare | Local `wrangler dev` demonstrates the scenario; deploy adds account requirements |
-| Auth / multi-tenancy | Prototype |
+| Cloudflare production deployment, T3 Connect, or public remote pairing | The requested acceptance is a local demonstration; remote reachability and production operations require separate credentials and security scope |
+| Full T3 Environment feature parity | v12 implements only a tested native vertical slice; unsupported capabilities remain absent |
+| General host shell, Git/worktrees, package installation, pull requests, browser, voice, or relay features | The workerd agent is not a general-purpose host runtime and must not advertise capabilities it does not implement |
+| Generic provider marketplace or arbitrary provider drivers | v12 supports only explicitly implemented and tested provider configurations |
 | Agent tools beyond code-fix loop (search, shell, packages) | The loop is code → check → run → fix only |
 | tsc-rs inside the worker runtime | Corrected 2026-10-13 — no longer out of scope: the wasm build is unpublished; built from source at pin 569df52 — shipped in-isolate (Phase 6, WASM-01..05) |
 | Guest async / multi-file bundling in sandbox | Sync single-file guests keep the sandbox small and provably safe |
@@ -129,6 +149,14 @@ Which phases cover which requirements. Updated during roadmap creation.
 | FORK-01 | Phase 7 — tsc-rs fork: multi-run held instances | Done |
 | FORK-02 | Phase 7 — tsc-rs fork: multi-run held instances | Done |
 | FORK-03 | Phase 7 — tsc-rs fork: multi-run held instances | Done |
+| T3ENV-01 | To be mapped | Pending |
+| T3ENV-02 | To be mapped | Pending |
+| T3ENV-03 | To be mapped | Pending |
+| T3ENV-04 | To be mapped | Pending |
+| T3ENV-05 | To be mapped | Pending |
+| PROV-01 | To be mapped | Pending |
+| PROV-02 | To be mapped | Pending |
+| DEMO-01 | To be mapped | Pending |
 
 **Coverage:**
 - v1 requirements: 21
@@ -139,4 +167,4 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 ---
 *Requirements defined: 2026-10-10*
-*Last updated: 2026-10-11 after roadmap creation — all 21 v1 requirements mapped to phases*
+*Last updated: 2026-11-09 for milestone v12*
