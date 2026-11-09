@@ -1,161 +1,159 @@
-# Feature Landscape
-**Domain:** in-isolate coding agent runtime | **Researched:** 2026-10-10
+# Feature Research
 
-## Context: two schools of sandboxed code-exec agents
+**Domain:** Native T3 Code environment for a Cloudflare workerd agent  
+**Researched:** 2026-11-09  
+**Confidence:** MEDIUM — findings checked against official T3 Code docs/source at commit `c6ca6056309904f89b90b6055d797973be0a0939` and current project files; the full environment RPC contract is broad and must be pinned and live-tested during implementation.
 
-Everything in this space splits into two camps, and iso-agents' feature set should be
-chosen against the camp it belongs to:
+## Feature Landscape
 
-- **Out-of-process microVM school** — e2b (Firecracker VMs per sandbox, pause/resume that
-  saves filesystem *and* memory), Vercel Sandbox (Firecracker microVMs, "start in
-  milliseconds", snapshots, Active-CPU billing), Cloudflare Sandbox Containers (microVM
-  with own kernel, Durable Object-scheduled). These optimize for **environment richness**:
-  shells, files, package installs, long-lived processes, coding agents like Claude Code
-  running inside.
-- **In-isolate school** — TS Playground / `@typescript/vfs` (full `ts.createProgram`
-  type-check in a browser with an in-memory file system), quickjs-emscripten (untrusted JS
-  in WASM, "supports browsers, NodeJS, Deno, Bun, Cloudflare Workers"), Cloudflare Dynamic
-  Workers / Worker Loader (load an untrusted module as a new Worker at runtime with
-  `globalOutbound: null`), Cloudflare Agents SDK's "Code Mode" (`@cloudflare/codemode`: LLMs
-  generate executable TypeScript instead of tool calls) and `@cloudflare/shell` (sandboxed
-  JS execution + virtual filesystem), Val Town (user/AI-written vals deployed in ~100ms on
-  isolates). These optimize for **request-scoped, zero-provision loops**.
+### Current Boundary
 
-iso-agents is squarely in the second school, so its features should maximize **observability
-of the loop** (transcript, diagnostics, timings) rather than environment richness (files,
-shells, installs). That single principle drives every recommendation below.
+This repository is currently a local-only, stateless HTTP Worker: `/agent/run` invokes the code/check/execute loop, `/agent/shell` runs commands over a per-request VFS, and the LLM seam is `LLM_PROVIDER=mock|openai`. The latter chooses an internal text-completion backend; it is not a T3 environment protocol, project/workspace store, T3 provider instance, or T3 agent adapter. See `src/index.ts`, `src/shell/shell.ts`, `src/agent/provider.ts`, and `docs/launch-agent.md`.
 
-Notably, Cloudflare's Agents SDK feature list is the "production version" of this exact
-prototype: Code Mode (generate TS, not tool calls), sandboxed execution in an isolated
-Worker with a VFS, runtime bundling (`@cloudflare/worker-bundler`), built-in observability
-(tracing, metrics, structured logs). iso-agents is a hand-rolled, single-request slice of
-that stack — which is fine; the point is demonstrating the type-check-speed thesis.
+T3 Code’s native environment is the owner of projects, workspace/filesystem access, provider runtimes, and state. Clients discover an environment from its public descriptor, authenticate to it, and use authenticated HTTP plus WebSocket RPC. The public descriptor includes a stable `environmentId`, label, platform, server version, protocol version, and capability object. T3’s current source declares orchestration protocol version 2. A random `/healthz` isolate `instanceId` is not a substitute for this persistent environment identity. [1–4]
 
-## Table Stakes
+### Table Stakes (Users Expect These)
 
 | Feature | Why Expected | Complexity | Notes |
-|---|---|---|---|
-| Task spec intake (structured body) | Every comparable runtime has a first-class "run this" entry point (e2b `Sandbox.create` + `commands.run`; Vercel `sandbox run`/SDK; Val Town HTTP vals) | Low | `POST /agent/run` accepts `{task, assertions[], options{maxIterations, sandboxTimeoutMs}}`; validate and echo the spec back in the response so runs are self-describing |
-| Multi-iteration loop w/ error feedback | This *is* the product; the evaluator/critic pattern is documented in cloudflare/agents' Anthropic Patterns guide; Townie/codemode do generate→run→fix | Med | Loop logic is simple; the hard part is the loop *state*: capture per-iteration records as you go, don't retrofit |
-| Iteration transcript in response | All agent stacks expose step history (cloudflare/agents persists chat messages; e2b returns command output; agent conventions everywhere) | Low | Append-only array: iteration #, LLM output (code), type-check diagnostics, sandbox result, assertion results, timings. Data loss here is unrecoverable later — build on iteration 1 |
-| Structured TS diagnostics | TS Playground/twoslash established {message, file, line, character, code} diagnostics as the interface to compile errors; the LLM feedback needs them machine-readable | Low | `ts.getPreEmitDiagnostics` → flat JSON. Filter to errors/warnings (drop hints) before feeding back — diagnostic noise is the #1 loop-quality risk |
-| Per-step timings | The whole tsc-rs thesis is quantitative; Vercel bills agent sandboxes on Active CPU precisely because wall-vs-active time matters for agent loops. Core Value says "measured, not asserted" | Low | `performance.now()` around each phase (LLM, type-check, transpile, sandbox, assert) per iteration + run total. workerd supports it |
-| Health endpoint | Universal (`/healthz` on every agent runtime; e2b/Vercel expose sandbox/infra status) | Low | Return version, TS version, provider in use (mock/openai), QuickJS WASM warm/cold — free debuggability for demos |
-| Run inspection endpoint | e2b and Vercel both model sandboxes as addressable objects with GET-able state; lets a curl demo re-inspect without re-running | Low–Med | In-memory `Map<id, RunRecord>` keyed by `crypto.randomUUID()` (native in workerd). Respond 404 with a body noting runs are isolate-lifetime — set expectations honestly |
-| Max-iteration / cost guardrail | Every agent framework bounds the loop (max-steps in agent SDKs; Vercel/e2b bound sandbox lifetime and bill CPU) | Low | Default 3–5 iterations. Terminal status `maxed-out` must be distinct from `green` and `error` — a loop that exhausts budget is a *result*, not a crash |
-| Sandbox execution timeout + memory cap | quickjs-emscripten ships this as API: `shouldInterruptAfterDeadline`, `memoryLimitBytes`, `runtime.setMemoryLimit`, `setMaxStackSize`. Vercel/e2b kill runaway commands. First `while(true)` the LLM writes will hang `wrangler dev` without it | Low | It's an argument to `evalCode`. Report timeout as a structured failure fed back to the LLM, never a thrown 500 |
-| In-memory VFS as compiler host | `@typescript/vfs` exists precisely for this ("run TypeScript projects in-memory in a browser or node"); TS Playground uses it via the playground worker | Low–Med | Only the run's files + default lib.d.ts. No npm resolution — generated code must be dependency-free (state this in the spec intake docs) |
-| Run-level wall-clock budget | workerd caps request duration; per-sandbox timeout doesn't bound the *whole* loop (N iterations × check+run). e2b/Vercel bound sandbox lifetime for the same reason | Low | Hard deadline checked between iterations; on breach, return partial transcript with status `deadline-exceeded` |
-| Deterministic mock LLM provider | Zero-key demo is a stated constraint; comparable demos (playgrounds, codemode examples) all run without live secrets | Low–Med | The mock must be **stateful across iterations** (emit a deliberately broken v1, then fix based on the fed-back errors) or the loop demo is fake. Fixture keyed to bundled example tasks |
-| Machine-readable final status | Composability: `green \| typecheck-failed \| tests-failed \| sandbox-timeout \| deadline-exceeded \| maxed-out \| internal-error` | Low | Single `status` + `reason` field. Without this, every consumer re-parses the transcript to know what happened |
+|---------|--------------|------------|-------|
+| Native environment discovery and compatibility descriptor | T3 needs to identify a reachable environment and know which wire/protocol features it supports before showing it as connected. | HIGH | Implement `GET /.well-known/t3/environment` with a stable, configured identity, label, platform, server version, protocol version, and truthful capabilities. Advertise the protocol version actually implemented. T3 validates a route’s descriptor identity before sending credentials. A health endpoint alone is not discovery. [1–3] |
+| Stable environment identity and two simultaneous instances | Saved T3 connections identify environments independently of URLs and process restarts; the milestone explicitly requires two distinguishable workerd-backed environments. | HIGH | Run two `wrangler dev` workers on different ports with distinct, stable IDs and labels. Identity must come from explicit per-instance configuration or durable storage; an isolate-generated UUID that changes after restart fails the saved-connection contract. Assert both are simultaneously connected and never share IDs, credentials, or workspace state. [2, 3] |
+| Secure direct pairing, authorization, and revocation | A native environment connection must not be an unauthenticated public API. T3 pairing uses an approved one-time credential to issue scoped sessions; authenticated WebSocket access is distinct from authorization for each RPC. | HIGH | Provide the local direct-pairing path needed by the demo: fresh pairing material, explicit approval, scoped exchange, protected credential handling, expiry/revocation, and authenticated socket setup. Do not expose raw tokens in descriptors, logs, status, or reusable URLs. T3 Connect/relay is not required for local-only acceptance; do not imply that localhost pairing makes a worker remotely reachable. [4–6] |
+| Authenticated WebSocket RPC and minimal orchestration lifecycle | T3’s clients use a live RPC session and state subscriptions, not only a one-shot REST endpoint. The socket becoming ready depends on initial configuration/state synchronization. | VERY HIGH | Build the narrowest real T3-supported vertical slice around the existing loop: create/select a project and thread, submit a task, receive lifecycle/transcript updates, and observe terminal success/failure. Map to the current agent loop; do not claim native support merely because HTTP can call `/agent/run`. Implement cancellation only if it can stop the actual in-flight work. The core RPC/session contract is not an optional feature flag. [3, 5, 7] |
+| A project/workspace model with honest file semantics | T3 organizes threads and work around environment-owned projects and checkouts. A bare HTTP service with no project representation is not an environment users can meaningfully select. | HIGH | The smallest honest option is one explicitly virtual, bounded project backed by an environment-scoped workspace abstraction. The existing per-request VFS is not persistent across shell requests and has no filesystem/checkout semantics. Do not advertise a normal persistent checkout, Git, worktrees, shell, or package installs unless implemented. Worker isolate memory is restart-volatile; durable project data requires a separately chosen persistence mechanism or an explicit ephemeral-demo contract. [7–9] |
+| A user-visible, supported provider add/configuration path | T3 users expect provider instances to be discoverable and configurable in T3, with settings and credentials associated with the environment that runs the provider. | VERY HIGH | First resolve the integration shape: implementing a T3 provider is usually a T3 Code code change (adapter/driver, settings schema, client/server registration, status/catalog, tests), then users add/configure an instance in Settings → Providers. This repo’s `LLM_PROVIDER=mock|openai` only picks the Worker’s internal completion backend and has no T3 instance, model catalog, session lifecycle, or setup UI. A key field or Wrangler variable alone is not evidence that T3 can add a provider. [10–12] |
+| Truthful capability advertisement | T3 uses capability flags to hide optional controls and avoid sending unsupported operations. Claiming a capability that fails at runtime is a product bug. | MEDIUM (mandatory correctness gate) | Start with the smallest protocol-compatible descriptor. Omit optional capabilities or report `false` unless the corresponding operation works end-to-end. Environment flags include optional VCS/worktree, pull-request, attachment, scheduled-task, browser, peer-link, project-override, voice, and update features. Provider-adapter capabilities are a separate contract (streaming, fork/rollback, steering, approvals, subagents, etc.). Capability flags do not waive core discovery, auth, RPC, project representation, or orchestration requirements. [1, 10, 13] |
+| Clear connection and request failure states | Users must distinguish unreachable, incompatible, unauthorized, disconnected, and failed-task states; silent fallback can connect to the wrong service or mislead the user. | MEDIUM | Preserve structured errors and stable environment identity through retries. Reject an incompatible descriptor instead of trying other URLs as if they were the same service. For local tests, show which port/instance is connected and prove the other remains live. [3, 5] |
 
-## Differentiators
+### Differentiators (Competitive Advantage)
 
 | Feature | Value Proposition | Complexity | Notes |
-|---|---|---|---|
-| Typechecker seam with a *second* implementation | The actual thesis (tsc-rs drop-in). A seam with one impl is a guess; two impls is a design. Cheap proof: a `transpile-only` checker and/or a `noop` checker selectable via query param | Low | Interface: `check(files) → {diagnostics, ms}`. Document the constraint in the interface itself: tsc-rs ships native binaries only (linux-x64/arm64, darwin-arm64), no WASM — future slot is server-side, not in-isolate |
-| `POST /typecheck` with N-run stats | The tsc-rs benchmark hook. Returning median/p50 of N runs + TS version + config makes the number citable, like playground compile-latency folklore | Low | Accept `{code, config?, runs?}`; return diagnostics + ms distribution. Nearly table stakes for this project (it's in the spec) — the stats flourish is the differentiator |
-| Per-iteration diffs (vₙ → vₙ₊₁) | Makes self-correction *legible* — the demo money-shot; IDEA.md already promises it | Low–Med | Store full file per iteration in transcript, compute diff at read time with a ~40-line line-diff (don't pull a diff dependency) |
-| Incremental type-check across iterations | The real "fast loop" demo: reuse the TS `Program` between iterations (small edit → cheap re-check) — the concrete mechanism tsc-rs promises to make trivial | Med–High | Plain `typescript` package can do it (`createProgram` with `oldProgram`) but program-reuse bugs are subtle. Prototype can ship wall-time for full checks and *document* incremental as the tsc-rs payoff |
-| Wall-vs-CPU framing of timings | Vercel's Active-CPU pricing exists because agent wall time is dominated by waiting (they cite research: 71–98% of agent runtime is waiting on inference). iso-agents' twist: with a mock LLM there's no wait, so type-check *is* the wall time — sharpen that claim | Low (as documentation) | workerd exposes wall-clock (`performance.now`) but little reliable CPU-time API; honest move: report wall + note that in-isolate type-check is synchronous, so wall≈CPU during check. Don't fake CPU numbers |
-| SSE/streaming progress | Live loop observation; cloudflare/agents has resumable streaming for chat | Med | workerd handles SSE fine, but with a mock LLM the whole run finishes in <1s — streaming demos nothing. Only worth it if a real-LLM demo is imminent; polling `GET /agent/run/:id` gives 80% of the value for 20% of the work |
-| Run artifacts as downloadable JSON | Transcript becomes a reusable fixture (tests, blog posts, benchmark comparisons); mirrors e2b's results-export ethos | Low | `GET /agent/run/:id?download=1` with `Content-Disposition: attachment` — trivial once transcript exists |
-| In-sandbox assertion harness | Spec assertions run *inside* QuickJS with the generated code, returning structured `{name, pass, error}` — far tighter LLM feedback than raw stack traces | Med | Inject only `console` + `assert` host functions. Keep the assertion-result shape stable; it's the loop's feedback contract |
-| Prompt-injection hardening notes | Honest attack-surface doc: spec text and (later) fed-back error text are untrusted; the real boundary is host-function exposure to QuickJS, not the LLM prompt | Low (docs) / Med (hardening) | Minimum: sandbox gets zero host functions except injected assert/console; size caps on spec+code; NOTES.md documenting why. Real prompt-injection defense is out of prototype scope |
+|---------|-------------------|------------|-------|
+| Workerd-native code/check/execute loop exposed as a T3 thread | The unusual value is execution and type-checking inside workerd, not general-purpose remote shell access. | HIGH | Adapt the existing loop rather than replacing it with a Node/host executor. Preserve per-step timings, diagnostic feedback, sandbox limits, and zero host `eval`/`new Function`; surface these as useful thread events or final details. Avoid claiming T3’s native provider runtime unless an actual adapter/provider integration exists. [13] |
+| Dual-environment local demo and regression harness | Proves real environment identity and multi-environment routing, rather than a single mock connection or screenshot-only state. | MEDIUM | Start two real workerd workers with distinct configured IDs/ports, pair each in T3, and exercise a task in each. Test reconnect, wrong-route identity rejection, and no cross-environment project/config leakage. Include the provider-add/config flow in the same verification scenario. [2, 3] |
+| Capability-driven minimal surface | A small integration can still feel coherent if unsupported T3 controls are absent rather than half-working. | MEDIUM | Advertise only the supported virtual project and task path; leave optional capabilities absent/off. In particular, do not set `pullRequests`, `vcsBranchStatus`, `worktreesDirectory`, terminal/process features, or `serverBrowser` by inference from T3’s full server. [1, 10, 13] |
+| Secret-safe configuration diagnostics | Makes the provider path useful without leaking keys or reporting a configured provider as ready when it is not. | MEDIUM | Validate required settings and report only provider identity/readiness, never raw values. Keep T3-side provider credentials on the owning environment boundary. For a local Worker, define how configuration survives restart and how a user edits it; Wrangler deployment secrets are not a per-user provider-instance database. [4, 10, 12] |
 
-## Anti-Features
+### Anti-Features (Commonly Requested, Often Problematic)
 
-| Anti-Feature | Why Avoid | What to Do Instead |
-|---|---|---|
-| Auth / API keys / rate limiting | Local `wrangler dev` demo, single user; every guard adds friction to the thesis demo | README note: "local prototype, no auth — do not expose publicly". Per-run size caps (spec/code bytes) are the only input hygiene worth having |
-| Persistence (Durable Objects / KV / R2) | Already declared out of scope; DO adds billing, migrations, and a second runtime model — none of which the type-check-speed thesis needs. In-memory store also *demonstrates* the request-scoped claim | `Map` in isolate memory + explicit "runs die with the isolate" docs on the 404 body of `GET /agent/run/:id` |
-| UI / chat front-end | cloudflare/agents ships a whole playground app; that's a product, not a prototype. JSON is the interface; curl + jq is the dashboard | Pretty-printed JSON responses + the downloadable artifact. Optional: zero-UI trick of returning an `text/html` transcript via query param only if demoing to non-devs (skip it) |
-| Production deploy (workers.dev / account) | Prototype targets local only; deploy adds account/tokens and invites "real traffic" problems (auth, limits) that are anti-features | `wrangler dev` + curl script (`demo.sh`) that runs the whole happy path |
-| Agent tools beyond the loop (web search, shell, package install, file edits) | Declared out of scope; each tool multiplies sandbox surface. Environment richness is the *other* school's game | Keep the loop code→check→run→fix. The VFS holds exactly the run's files |
-| Multi-file projects / module resolution / bundling | `@cloudflare/worker-bundler` shows how much machinery runtime bundling is; npm resolution breaks the zero-network, zero-key demo | Single entry file + compiler's default lib. `@typescript/vfs` gives the lib files in-memory; reject imports with a clear diagnostic fed back to the LLM |
-| Token accounting / prompt caching | Mock provider has no tokens; real-provider token meters are production concerns with zero prototype value | Report **LLM call count** and per-call latency only |
-| Sandbox-escape hardening beyond defaults | QuickJS-WASM with no host functions is already the security model; hardening *beyond* it (seccomp, syscall filters) belongs to the microVM school | Freeze the policy: QuickJS + interrupt deadline + memory limit + zero host functions (except assert/console), documented once |
+| Anti-Feature | Why Requested | Why Problematic | Alternative |
+|--------------|---------------|-----------------|-------------|
+| MCP-only endpoint presented as native Environment support | MCP is a known way for outside agents to call T3 tools. | T3 documents MCP for outside agents; it does not replace environment discovery, pairing, environment RPC/WebSocket, projects, or T3’s provider/session UI. An `/mcp` route alone fails the stated native-environment acceptance. | Implement the actual environment protocol slice and use MCP only as a separate optional integration. [6] |
+| Treat `LLM_PROVIDER=openai` as “add provider” in T3 | Both descriptions contain “provider” and OpenAI credentials. | The project seam calls a chat-completions API from inside its own agent loop. T3 “provider” means a coding-agent runtime/integration and its provider instances, sessions, capabilities, catalogs, and setup. Conflating them creates an untestable promise. | Specify one of two separate scopes: (a) a real T3 provider integration for this agent, or (b) a clearly labelled Worker-internal LLM configuration surface. Do not call (b) a T3 provider adapter. [10–13] |
+| Claim full T3 environment or full provider compatibility | The official product supports many workspaces, tools, providers, settings, and workflows. | The native contracts and source are much broader than this stateless Worker; returning a descriptor while omitting required base RPC behavior only creates a false “connected” state. | Pin the T3 protocol version, implement/test one minimal vertical slice, and disable only genuinely optional capabilities. [1, 3, 7, 10] |
+| Advertise filesystem, shell, Git, worktrees, or persistence over the current per-request VFS | These features make an environment look familiar in the UI. | The current VFS is request-scoped; the Worker does not own a normal host checkout or process shell. Data/state would vanish between requests or restarts, and a UI could imply unsafe or nonexistent host access. | Label a virtual workspace explicitly and implement its persistence/lifecycle before offering file-backed project features. Otherwise omit those optional capabilities and state the limitation. [8, 9, 13] |
+| T3 Connect, public deployment, or arbitrary Internet pairing in the MVP | Enables phone/web access beyond localhost. | Out of scope for local-only acceptance and introduces tunnel, HTTPS, account, credential, and reachable-origin requirements. T3 Connect does not proxy an unreachable backend into reachability. | Use direct local pairing for a same-machine demo; add remote routes only as a separate, authenticated milestone. [4, 5, 14] |
+| Generic “add any provider by entering a URL/key” UI | Looks like the shortest way to support provider setup. | T3 provider additions require a declared integration and behaviors; arbitrary chat endpoints do not implement T3 thread/session/model/runtime semantics. Worker environment variables are not necessarily mutable through T3 settings. | Add one supported, named provider/configuration flow with a precise contract, or leave arbitrary provider authoring out of scope. [10–12] |
+| Simulate unsupported features with empty success responses | Keeps more UI controls visible and appears compatible. | Capability and RPC consumers can persist or act on those results; a false success is worse than a visible unsupported state. | Omit/disable optional capabilities and return typed unsupported errors where the protocol calls for them. |
 
-## Feature Dependencies
+### Provider Terminology: Required Scope Decision
 
-```
-request schema + status model + in-memory run registry (ids)
-  → every endpoint
+In T3 Code product terminology, a **provider** is a supported coding-agent integration (for example Claude Code, Codex, Cursor, OpenCode, or an ACP agent) running in an environment. T3’s “add a provider” engineering guide calls for an adapter/driver, instance settings schema, client and server registration, status/model/catalog behavior, setup/auth handling as applicable, and replay coverage. Users then add/configure provider **instances/accounts** in T3’s Providers settings. It is not a generic form that turns any LLM URL into a T3 provider. [10–12]
 
-LLM provider seam (interface) + mock provider
-  → agent loop
+By contrast, this repo’s `LlmProvider` is an internal `complete(messages)` abstraction. `mock` is the deterministic default; `openai` makes an OpenAI-compatible chat-completions request, selected through Worker environment variables. It does not expose a T3 provider instance, provider thread/session lifecycle, catalog, setup screen, or T3 RPC methods. [13]
 
-in-memory VFS (@typescript/vfs-style)
-  → in-isolate type-check (typescript package)
-    → structured diagnostics extraction
-      → error feedback to LLM
-        → multi-iteration loop
+Therefore acceptance must name the intended path:
 
-Typechecker interface (seam)
-  → ts-package checker impl
-  → transpile-only/noop checker impls (proves the seam)
-  → POST /typecheck benchmark endpoint
+1. **Native T3 provider addition (recommended if “add provider” means T3 product semantics):** implement/register a named provider integration in T3 Code (likely a cross-repository task) that invokes this workerd agent with a supported T3 thread/session contract; test adding/configuring its instance in T3. The current Worker alone cannot make a new provider appear in T3’s catalog.
+2. **Worker-internal LLM configuration:** provide a T3-facing control/configuration path for the Worker’s existing `mock|openai` choice and secrets, and call it exactly that. This is not a T3 coding-agent provider integration and should not be counted as one unless the milestone explicitly narrows its meaning.
 
-transpile (ts.transpileModule)
-  → QuickJS runtime init (interrupt deadline + memory limit)
-    → sandbox executor
-      → in-sandbox assertion harness
-        → loop assertion results
+Either choice still needs a working native environment connection. Provider discovery/configuration does not replace environment discovery, authentication, projects, or WebSocket RPC.
 
-agent loop (composes provider + checker + executor + harness)
-  → transcript capture (in-loop, from iteration 1)
-    → GET /agent/run/:id
-    → per-iteration diffs (computed at read)
-    → artifact download
+### Feature Dependencies
 
-per-step timing wrapper
-  → per-iteration + per-run timings
-    → POST /typecheck stats
-    → the quantitative tsc-rs story
+```text
+stable per-instance identity + descriptor (protocol v2)
+    └── direct route validation / environment discovery
+          └── one-time pairing + scoped auth + credential revocation
+                └── authenticated HTTP + WebSocket RPC session
+                      └── initial environment/project state
+                            └── virtual project/workspace contract
+                                  └── T3 thread/task lifecycle mapped to agent loop
+                                        └── supported provider add/config path
+                                              └── two-instance end-to-end proof
 
-hard requirement ordering: sandbox timeout/memory limits MUST exist before the
-loop's first real (non-fixture) run — an LLM-written `while(true)` without
-shouldInterruptAfterDeadline hangs wrangler dev with no recovery.
+capability audit ──gates──> every optional UI affordance and RPC
 ```
 
-## MVP Recommendation
+### Dependency Notes
 
-One-sitting build order, each step independently curl-verifiable:
+- **A stable ID requires a stable source of truth:** current `instanceId` is an isolate-lifetime diagnostic. Configure two separate IDs for local instances and make each persist across restarts; URL/port and git repository identity are not the environment ID. [2–3, 13]
+- **Pairing requires identity and a route first:** T3 checks the public descriptor to ensure the URL answers as the intended environment before sending its credential. Pairing tokens must not be issued to an unverified endpoint or exposed in discovery. [3–5]
+- **Native task execution requires more than the existing HTTP route:** an authenticated T3 RPC session and project/thread model must exist before mapping messages and terminal status to `/agent/run`. If work is asynchronous or cancellable, the environment must preserve correlation and stop semantics instead of returning a fake completed response. [5, 7]
+- **A T3 provider requires provider integration code:** T3’s provider docs make it an adapter/driver plus client/server registration and testing, not an environment capability toggle. A Worker setting is not sufficient. [10–12]
+- **Capabilities are selective, not a bypass:** flags may hide optional areas such as VCS/worktrees, pull requests, attachments, peer links, browser, voice, or schedules. They do not turn an arbitrary REST service into a valid environment or eliminate baseline project/orchestration contracts. [1, 7]
 
-1. **Worker skeleton**: Hono-or-plain router, `/healthz`, JSON error contract, in-memory
-   run registry with `crypto.randomUUID()`, status model enum.
-2. **Type-check core (the thesis)**: VFS + Typechecker interface + `typescript`-package
-   impl returning structured diagnostics; `POST /typecheck` with wall-ms (+ median of N).
-   This is the riskiest integration (TS package inside workerd) — de-risk it first.
-3. **QuickJS executor**: quickjs-emscripten (Workers variant loading per its Cloudflare
-   example), `shouldInterruptAfterDeadline` + `memoryLimitBytes` from day one, injected
-   `console`/`assert`, structured assertion results. Second-riskiest integration — second.
-4. **Mock LLM + provider seam**: fixture-based, stateful across iterations (broken v1 →
-   fixed v2 on error feedback); OpenAI-compatible impl behind env vars, untested but typed.
-5. **Agent loop**: compose 2–4 with max-iterations, run deadline, per-step timings,
-   transcript capture. `POST /agent/run` returns full transcript + final status.
-6. **`GET /agent/run/:id`**: replay any recent run.
+### MVP Definition
 
-If time remains, in this order: per-iteration diffs (read-time, no dep) → artifact
-download (`?download=1`) → /typecheck N-run stats. Explicitly **defer**: SSE streaming,
-incremental program reuse (document as the tsc-rs payoff instead), prompt-injection
-hardening beyond the no-host-fn policy + notes, multi-file support.
+#### Launch With (v1)
 
-The demo narrative falls out for free: same task, mock LLM, curl → JSON with
-`typecheckMs` front and center, plus `/typecheck` numbers proving "the check is cheap
-enough to do N times per request" — which is the entire reason this prototype exists.
+- [ ] **One real protocol-compatible T3 environment vertical slice** — descriptor/discovery, stable ID, direct pairing, scoped authentication, and authenticated WebSocket RPC; pin protocol version and verify with the actual T3 client. This is the definition of native integration, not an MCP route. [1–7]
+- [ ] **Two simultaneously running local workerd instances** — distinct persisted/configured environment IDs, routes, and state; prove reconnect and wrong-route rejection. [2–5]
+- [ ] **One intentionally bounded project/workspace** — state explicitly whether it is virtual and ephemeral or backed by selected persistence; do not expose unsupported host filesystem, Git, shell, or worktree features. [7–9, 13, 14]
+- [ ] **One end-to-end thread/task operation mapped to the existing agent loop** — send a task, observe a real terminal result/transcript, and preserve sandbox/time limits. [5, 7, 13]
+- [ ] **One named provider-add/configuration path that matches the agreed definition** — if native T3 provider semantics are required, implement/test the cross-repo provider registration and instance flow; if only `LLM_PROVIDER` configuration is in scope, label it internal LLM configuration, not T3 provider addition. [10–14]
+- [ ] **Minimal truthful capability descriptor** — capability test asserts all unsupported optional features are false or absent and all advertised ones work. [1, 13]
+
+#### Add After Validation (v1.x)
+
+- [ ] Persist project files, run history, provider configuration, and pairing/revocation state across worker restarts — add only after selecting storage and defining the local-only story.
+- [ ] Add further T3 project operations (search, file browse/write, project creation) when their virtual/persistent workspace mapping is stable.
+- [ ] Add cancellation/progress streaming and richer thread history after the basic RPC mapping proves compatible.
+- [ ] Add further supported providers or model/catalog controls only as actual provider integrations, not as arbitrary URL acceptance.
+
+#### Future Consideration (v2+)
+
+- [ ] Git branches, worktrees, shell/terminal, package installation, pull requests, browser, attachments, scheduled tasks, and peer environments — only with concrete runtime support and corresponding capability tests.
+- [ ] T3 Connect, public remote pairing, or Cloudflare production deployment — requires separate reachability, HTTPS, auth, secrets, and operational work; none is implied by a local workerd demo.
+- [ ] A generic third-party provider marketplace — requires adapter lifecycle, compatibility policy, secret isolation, and provider-level capability conformance beyond this milestone.
+
+### Feature Prioritization Matrix
+
+| Feature | User Value | Implementation Cost | Priority |
+|---------|------------|---------------------|----------|
+| Protocol-v2 discovery and stable per-environment identity | HIGH | HIGH | P1 |
+| Direct pairing, scoped auth, and authenticated RPC/WebSocket | HIGH | HIGH | P1 |
+| Two concurrently connected workerd environments | HIGH | MEDIUM | P1 |
+| One project/workspace plus one agent task lifecycle | HIGH | HIGH | P1 |
+| Precisely defined provider add/config path | HIGH | HIGH | P1 |
+| Truthful optional capability advertisement | HIGH | MEDIUM | P1 |
+| Durable workspace/settings across restarts | MEDIUM | HIGH | P2 |
+| Git/worktrees, shell, PRs, browser, relay | LOW for acceptance | VERY HIGH | P3 |
+
+**Priority key:** P1 = must have for this milestone; P2 = add after the native slice works; P3 = explicitly deferred.
+
+### Competitor Feature Analysis
+
+| Feature | T3 Code native environment | Current iso-agents | Recommended approach |
+|---------|----------------------------|-------------------|----------------------|
+| Environment identity/discovery | Public protocol descriptor and stable ID | `/healthz` reports worker/isolate identity; no T3 descriptor | Add T3 descriptor and stable configured IDs; keep isolate ID diagnostic-only. |
+| Authentication | Pairing grants, scoped sessions, HTTP and WebSocket tickets | No auth; local-only | Implement direct local pairing and scoped session/RPC security; do not expose unauthenticated outside local test. |
+| Projects/workspaces | Environment-owned projects and workspace/filesystem operations | Per-request in-memory VFS | Choose a virtual or persistent workspace contract; do not imply a host checkout. |
+| Orchestration | RPC commands, subscriptions, thread/session lifecycle | Stateless REST calls to run/shell | Implement a real T3 RPC vertical slice that maps to the loop, or report incompatible. |
+| Providers | Registered agent integrations and configurable instances/accounts | Internal `mock|openai` completion seam | Treat native provider implementation and internal LLM configuration as separate features. |
+| Optional features | Advertised through capability flags | No T3 capabilities | Advertise only implemented optional operations; flags do not cover missing core protocol behavior. |
 
 ## Sources
 
-| Source | What it grounded | Confidence |
-|---|---|---|
-| Cloudflare Sandbox docs — developers.cloudflare.com/sandbox (fetched 2026-10-10) | Containers vs Dynamic Workers; Worker Loader with `globalOutbound: null` as sanctioned untrusted-exec path; "Build an AI code interpreter" guide | High |
-| cloudflare/agents README (github.com/cloudflare/agents, fetched 2026-10-10) | Production feature surface: Code Mode (`@cloudflare/codemode`), `@cloudflare/shell` sandboxed JS + VFS, `@cloudflare/worker-bundler`, observability (tracing/metrics/logs), Anthropic Patterns evaluator guide | High |
-| Vercel Sandbox docs — vercel.com/docs/sandbox (fetched 2026-10-10) | Firecracker microVM model, ms startup, snapshots/persistence; Active-CPU pricing citing 71–98% of agent runtime waiting on inference (arXiv-linked); SDK/CLI surface | High |
-| e2b docs — e2b.dev/docs (fetched 2026-10-10) | Sandbox lifecycle (create → commands.run → pause/resume saving fs+memory), templates, API-key model | High |
-| quickjs-emscripten README (github.com/justjake/quickjs-emscripten, fetched 2026-10-10) | Explicit Cloudflare Workers support + workers-specific WASM variant loading example; `shouldInterruptAfterDeadline`, `memoryLimitBytes`, `setMemoryLimit`, `setMaxStackSize`, module loaders, ES-module eval | High |
-| microsoft/TypeScript-Website README (fetched 2026-10-10) | `@typescript/vfs` ("run TypeScript projects in-memory in a browser or node"), `@typescript/sandbox`, twoslash (compile→diagnostics→render), playground-worker | High |
-| Val Town docs — docs.val.town (fetched 2026-10-10) | "You—and your AI agent—write and run JavaScript, always deployed in 100ms"; Townie agent; built-in version control | High (for stated claims); Low–Med (inferences about internal exec model) |
-| workerd dynamic-eval prohibition + unsafe-eval binding | Core constraint "no host dynamic eval → QuickJS-WASM route" | Medium — docs URL 404'd this session; corroborated indirectly by Cloudflare's Dynamic Workers as the sanctioned alternative and project docs |
-| typescript-eslint playground typed-linting in browser | "Full type-check in a constrained JS runtime is viable" claim | Medium — not fetched this session; well-known but secondhand |
-| tsc-rs figures (~11x vs JS tsc, ~1.6x vs tsgo, native-only, no WASM, 181,711 tests) | The thesis numbers and the "no WASM yet" seam constraint | Medium — secondhand from announcement video via project IDEA.md; not independently verified |
+**Official T3 Code source snapshot:** [`pingdotgg/t3code` commit `c6ca6056309904f89b90b6055d797973be0a0939`](https://github.com/pingdotgg/t3code/commit/c6ca6056309904f89b90b6055d797973be0a0939), read 2026-11-09.
+
+1. [`packages/contracts/src/environment.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/contracts/src/environment.ts) — protocol version, descriptor schema, optional environment capability fields.
+2. [`apps/server/src/environment/ServerEnvironment.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/apps/server/src/environment/ServerEnvironment.ts) — environment ID persistence and server capability advertisement.
+3. [`packages/client-runtime/src/connection/driver.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/client-runtime/src/connection/driver.ts), [`packages/contracts/src/environmentHttp.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/contracts/src/environmentHttp.ts) — route identity validation, descriptor and auth HTTP endpoint contracts.
+4. [`docs/user/remote-access.md`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/docs/user/remote-access.md) — pairing, direct routes, T3 Connect, and reachability expectations.
+5. [`docs/internals/environment-auth.md`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/docs/internals/environment-auth.md), [`apps/server/src/auth/EnvironmentAuth.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/apps/server/src/auth/EnvironmentAuth.ts), [`apps/server/src/auth/PairingGrantStore.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/apps/server/src/auth/PairingGrantStore.ts) — pairing grants, scopes, sessions, ticketed WebSocket authentication.
+6. [`docs/user/outside-agents.md`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/docs/user/outside-agents.md) — MCP explicitly serves outside agents; not the native environment transport.
+7. [`docs/internals/remote.md`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/docs/internals/remote.md), [`docs/internals/connection-runtime.md`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/docs/internals/connection-runtime.md), [`packages/contracts/src/rpc.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/contracts/src/rpc.ts) — HTTP/WebSocket environment connection, initial synchronization, RPC contract and state ownership.
+8. [`packages/contracts/src/project.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/contracts/src/project.ts), [`packages/contracts/src/filesystem.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/contracts/src/filesystem.ts), [`docs/user/project-settings.md`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/docs/user/project-settings.md) — project/workspace contract and environment/project settings ownership.
+9. Cloudflare official docs: [WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/) — WebSocket support and recommendation of Durable Objects for multi-connection coordination; [Workers limits](https://developers.cloudflare.com/workers/platform/limits/) — request CPU and isolate memory constraints.
+10. [`docs/internals/adding-a-provider.md`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/docs/internals/adding-a-provider.md) — provider integration engineering contract and client/server registration.
+11. [`docs/internals/providers.md`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/docs/internals/providers.md), [`docs/orchestration-v2/provider-capability-system.md`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/docs/orchestration-v2/provider-capability-system.md) — provider instance ownership and truthful runtime capability model.
+12. [`docs/user/providers-claude.md`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/docs/user/providers-claude.md) — example user-facing provider instance/account configuration.
+13. Project source: `src/index.ts`, `src/shell/shell.ts`, `src/agent/provider.ts`, `docs/launch-agent.md` — current Worker identity, stateless VFS, HTTP entry points, and `LLM_PROVIDER=mock|openai`.
+14. Project context: `.planning/PROJECT.md` and `.planning/REQUIREMENTS.md` — local-only workerd constraint, no account/API token requirement, and validated agent loop.
+
+**Confidence notes:** HIGH for protocol/provider terminology stated directly in official T3 schemas/docs/source; MEDIUM for the exact smallest viable end-to-end protocol subset because the public source defines a much larger RPC surface and no complete “minimal third-party Environment” guide was found; MEDIUM for this project’s proposed virtual-workspace boundary pending a workerd prototype and live T3 client verification. Do not treat absent documentation as proof that a feature is impossible.
+
+---
+*Feature research for: native T3 Code Environment integration for iso-agents*  
+*Researched: 2026-11-09*

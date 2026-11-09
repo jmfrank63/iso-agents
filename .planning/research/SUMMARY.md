@@ -1,63 +1,163 @@
-# Research Summary: iso-agents
-**Domain:** in-isolate coding agent runtime | **Researched:** 2026-10-10 | **Overall confidence:** HIGH
+# Project Research Summary
+
+**Project:** iso-agents  
+**Domain:** Native T3 Code Environment adapter for a stateless Cloudflare workerd agent  
+**Researched:** 2026-11-09  
+**Confidence:** LOW
 
 ## Executive Summary
 
-All four research files converge on one architecture: a single Cloudflare Worker run under `wrangler dev` (real workerd, no Cloudflare account), containing a request-scoped agent loop — prompt → LLM → in-memory VFS write → in-isolate type-check → transpile → QuickJS-WASM sandbox execution → spec assertions → error feedback → iterate — with every step timed and captured in an append-only transcript. The HTTP surface is four routes (`POST /agent/run`, `GET /agent/run/:id`, `POST /typecheck`, `GET /healthz`) served by a plain URL switch (zero router deps), with run state in an isolate-memory `Map` and 404s that honestly report isolate-lifetime state. Three pluggable seams — `LLMProvider` (mock default, OpenAI-compatible opt-in), `Typechecker` (typescript package now, tsc-rs slot later), `SandboxRuntime` (QuickJS-WASM only — workerd forbids host `eval`/`new Function`, so the WASM interpreter is not a choice but the only path) — keep each swap point isolated behind narrow interfaces.
+iso-agents currently runs a bounded code-generation, in-isolate type-check, and QuickJS-WASM execution loop behind stateless HTTP routes in workerd. It is not a T3 Environment server. Native T3 integration means a client can discover and identify an Environment, pair/authenticate with it, use its HTTP and WebSocket orchestration contract, operate on projects, configure supported providers, and rely on truthful capability declarations. MCP is a separate tool protocol for outside agents; an MCP endpoint or the existing `/agent/run` route cannot substitute for this Environment contract.
 
-The stack research (STACK.md) pins exact, npm-verified versions: wrangler 4.149.0 (bundling workerd 1.20261006.1), typescript from the pure-JS line, quickjs-emscripten-core 0.32.0 + a **sync** singlefile-or-wasmfile variant (asyncify costs 2× size/~40% speed for capabilities the loop must not use anyway), vitest 4.1.11 + the renamed `@cloudflare/vitest-plugin` 1.4.0. Two verified landmines shape everything: npm's `latest` typescript is now **7.x, the Go-native tsgo** — it cannot execute in-process inside workerd — and workerd's security model (no fs, no dynamic eval, frozen `Date.now()` during sync execution, 128 MB shared JS+WASM isolate memory) invalidates several "natural" designs (disk-backed compiler hosts, wall-clock-only sandbox deadlines, host-side eval shortcuts).
+The recommended architecture is a small host-side T3 protocol sidecar in front of the existing Worker: the sidecar owns stable identity, protocol/auth/RPC translation, and narrowly scoped provider configuration; the Worker remains the no-Node execution engine and is called through an authenticated local bridge. This is the best-supported boundary for the current request-scoped Worker and no-durable-state constraints, but must be confirmed against a pinned, actual T3 client before committing to broad implementation. Do not silently adopt Durable Objects or claim persistence: they conflict with the current project scope. In particular, two local workers or protocol mocks do **not** prove two environments connect to T3; that requires an actual compatible T3 app/runtime, successful pairing, and end-to-end use.
 
-The features research (FEATURES.md) places iso-agents squarely in the **in-isolate school** (TS Playground/`@typescript/vfs`, quickjs-emscripten, Cloudflare Code Mode) versus the microVM school (e2b, Vercel Sandbox). That camp choice yields the governing product principle: maximize **observability of the loop** (transcript, structured diagnostics, per-step timings, machine-readable terminal status) rather than environment richness. Table stakes are the loop itself, transcript-from-iteration-1, structured `{message,file,line,col,code}` diagnostics, timeout/memory guardrails, a stateful mock LLM (broken v1 → fixed v2, or the demo is fake), and `maxed-out` as a distinct terminal status. Differentiators worth building: a second trivial Typechecker impl to prove the seam, `/typecheck` N-run median stats, and read-time per-iteration diffs. Anti-features (auth, persistence, UI, multi-file/module resolution) are all correctly declared out of scope in PROJECT.md.
-
-The pitfalls research (PITFALLS.md) is the operational manual: the #1 trap is that `npm i typescript` no longer installs a workerd-runnable compiler (pin the pure-JS line and assert at boot); the #2 is unresolvable lib `.d.ts` files (inline them as text; `getDefaultLibFileName` returns a *name*, not contents). Sandbox-side, QuickJS aborts from guest stack overflow are **uncatchable and poison the whole WASM module** (fresh single-use contexts, `setMaxStackSize`, dispose discipline), interrupt handlers only poll at loop back-edges (counter-based handler as hard backstop — `Date.now()` freezes during sync execution), `setMemoryLimit` under-enforces totals (issue #271, reproduced on workerd), and the 128 MB isolate cap means tsc AST churn can silently evict the run store mid-session. The loop-side traps are messy LLM output (multi-tier extraction), prompt bloat/non-convergence (windowed history, stale-diagnostic early exit), and a too-perfect mock that never exercises the fix loop. One conflict requires a planner decision: STACK recommends **typescript@6.0.3** (verified pure-JS, tarball-inspected) while PITFALLS recommends pinning **typescript@~5.9.3** — both agree 7.x is unusable; see Gaps.
+The main risks are implementing only a health/MCP/REST façade, unstable or shared environment IDs, incomplete pairing/session and WebSocket behavior, implying persistent projects over a per-request VFS, and conflating the Worker’s internal `LLM_PROVIDER=mock|openai` setting with a T3 provider integration. Gate the work on a real client compatibility spike, implement only a narrow tested vertical slice, and advertise no capability that lacks a working operation. A T3 “add provider” flow additionally needs a registered T3 client-side driver/extension (or a deliberately narrower, accurately named configuration surface), not just Worker settings.
 
 ## Key Findings
 
-- **Stack:** wrangler 4.149.0 (`wrangler dev` = real workerd, no account) + typescript pure-JS line (6.0.3 per STACK, ~5.9.3 per PITFALLS — spike decides; **never `npm i typescript` unpinned: latest is native tsgo 7.x, unrunnable in-isolate**) + quickjs-emscripten-core@0.32.0 with a **sync** variant + vitest 4.1.11 / `@cloudflare/vitest-plugin` 1.4.0; everything else (router, LLM client, run store, validation) is zero-dependency hand-rolling.
-- **Architecture:** thin router → orchestrator owning the loop state machine → three injected seams (LLMProvider, Typechecker, SandboxRuntime) with in-memory VFS as single source of truth, transcript appended per iteration from step one, per-step `performance.now()` + `Date.now()` timings, and a fail-fast gate that skips sandbox execution whenever type errors exist.
-- **Critical pitfall:** `npm install typescript` now resolves to the native-only TS 7 (tsgo) — the in-isolate type-check plan silently dies at integration; pin the pure-JS line explicitly, verify via boot-time assertion (`ts.createProgram` exists, `lib.es5.d.ts` resolvable from the VFS), and document why the pin exists.
-- **Sandbox safety limits must exist before the first real loop run** — an LLM-written `while(true){}` without `shouldInterruptAfterDeadline`/counter interrupt hangs `wrangler dev` unrecoverably; and guest stack overflows abort the entire WASM module (uncatchable, poisons cached instances) → fresh single-use contexts per iteration, `setMaxStackSize`, dispose in `finally`.
-- **workerd platform semantics invalidate naive designs:** no filesystem (inline lib `.d.ts` as build-time text; hand-rolled CompilerHost, never `ts.sys`), `Date.now()` frozen during synchronous execution (op-count interrupt handler as hard backstop; timings may need dual-clock verification), `setMemoryLimit` under-enforces (enforce own budgets: ≤20KB generated source, ≤5 iterations), and the 128 MB isolate is shared JS+WASM so tsc AST churn can evict the run store — memoize lib SourceFiles, drop per-iteration programs.
-- **The mock LLM must be deliberately imperfect and stateful** — scripted broken-first iteration (with markdown fences, to exercise extraction) then error-driven fixes — or the loop's actual deliverable (diagnostics feedback → green) is never tested; feature principle throughout: observability of the loop over environment richness.
-- **Testing posture decision up front:** STACK recommends the renamed `@cloudflare/vitest-plugin` (in-workerd tests); PITFALLS 17 warns of pool-integration friction and recommends curl-against-`wrangler dev` E2E + pure-Node unit tests — pick one primary (suggested: curl-first, one plugin smoke test) before writing tests.
+### Recommended Stack
+
+Use the existing TypeScript `6.0.3`, Wrangler `4.149.0`, and workerd runtime, with Worker Fetch/WebSocket APIs and the existing QuickJS-WASM sandbox. Pin the T3 contract/build under test (research observed T3 Code `v0.1.7` and orchestration protocol 2); keep a small local conformance boundary rather than importing the private, Effect-based `@t3tools/contracts` package. Preserve `no_nodejs_compat`, no host `eval`/`new Function`, the existing `LlmProvider` seam, and mock as the no-key default.
+
+**Core technologies:**
+- **T3 Environment protocol v2:** discovery, identity, auth, projects, capabilities, and orchestration; implement the actual HTTP + WebSocket contract rather than MCP or existing Worker routes.
+- **Existing Cloudflare Worker/workerd:** bounded agent execution and sandbox; keeps the core runtime in its tested environment.
+- **Host-side protocol sidecar:** candidate compatibility layer for stateful identity/auth and T3 RPC, outside the Worker runtime.
+- **Existing `LlmProvider` interface:** internal model-call seam only; T3 provider registration/configuration is a separate integration.
+
+**Critical scope conflict:** STACK.md considers Durable Objects for durable state, but PROJECT.md explicitly excludes Durable Objects/KV/persistence and production deployment for this milestone. Do not add these by implication. A sidecar can hold state for a local demonstration; any persistence beyond that needs a requirements decision. Keep T3 v2 as a candidate pin until tested against the exact target T3 app/build.
+
+### Expected Features
+
+**Must have (native-environment table stakes):**
+- Real descriptor-based discovery with stable, independently configured environment IDs.
+- Direct pairing and scoped authorization, plus authenticated HTTP and WebSocket RPC.
+- An actual T3-supported project/thread/task path mapped to the existing agent loop, with honest file semantics.
+- Truthful capability flags and useful incompatibility/auth/task errors.
+- Two distinct environments verified concurrently in the actual T3 client, if this remains the milestone acceptance criterion.
+- A precisely defined supported provider add/configuration path.
+
+**Should have (differentiators):**
+- Preserve the workerd type-check/QuickJS execution loop and its resource/sandbox limits.
+- Separate per-instance state and secret handling, with a reproducible local two-environment harness.
+- Clear connection, interruption, mock-provider, and real-provider status.
+
+**Defer (v2+ or separate decision):**
+- Git/worktrees, host filesystem, shell/terminal, package installation, PRs, browser, voice, relay/T3 Connect, and production deployment.
+- Durable projects, sessions, provider settings, and workspace state unless storage is explicitly brought into scope.
+- Broad provider catalogs or arbitrary provider URLs. A real T3 provider requires T3-side driver/UI registration; internal OpenAI-compatible configuration is not equivalent.
+
+### Architecture Approach
+
+Keep `/agent/run`, `/agent/shell`, `/typecheck`, the per-request VFS, and sandbox as Worker responsibilities. Put T3’s versioned HTTP/auth and WebSocket RPC surface behind a separate adapter boundary. The preferred research design is a host-side sidecar with per-instance identity/auth/provider state and an authenticated loopback bridge to the Worker. Its exact RPC mappings must come from the pinned T3 client, not be inferred from REST routes. A direct in-Worker adapter remains technically possible, but is a secondary option only after a live workerd WebSocket/state spike; the research does not establish that it is already compatible.
+
+**Major components:**
+1. **T3 client/runtime** — actual discovery, pairing, provider settings, and RPC consumer; required for acceptance.
+2. **Environment sidecar** — stable descriptor identity, scoped auth/pairing, ticketed WebSocket RPC, capability gating, and per-instance configuration.
+3. **Worker bridge** — authenticated, bounded local calls and translation of supported operations to Worker endpoints.
+4. **Existing workerd Worker** — agent loop, type-checking, QuickJS-WASM guest execution, and supported internal model provider.
+5. **T3 provider client driver/extension** — required if “add provider” means a selectable/configurable provider in T3’s UI; not supplied merely by a Worker setting.
+
+### Critical Pitfalls
+
+1. **Calling MCP or `/agent/run` native Environment support** — require actual T3 descriptor/auth/HTTP+WebSocket orchestration and verify against the target T3 app.
+2. **Claiming two connections without a T3 target** — local mocks verify only a contract approximation; actual app/runtime pairing and task execution are required acceptance evidence.
+3. **False identity, auth, or capability claims** — use stable per-instance IDs, scoped/expiring credentials, and advertise only tested capabilities.
+4. **Treating request VFS as a persistent project** — do not claim filesystem/project persistence, host checkout, or shell features without a defined backing store and lifecycle.
+5. **Mislabeling provider configuration or leaking secrets** — register a real T3-side driver for T3 provider semantics; keep keys out of descriptors, URLs, logs, transcripts, and ordinary settings.
 
 ## Implications for Roadmap
 
-Suggested phase structure (each phase independently curl-verifiable; ordering follows the dependency chain in FEATURES.md with the two riskiest integrations spiked first):
+The current state has no phases defined; these are proposed phase groupings, not phase numbers. Treat actual-client compatibility and provider scope as early gates, not late polish.
 
-**Phase 1 — Scaffold + integration spikes.** wrangler.jsonc (compat date, `Text` rule for lib `.d.ts`), 4-route switch router, JSON error envelope, `/healthz` (version, TS version, provider, `instanceId`), in-memory run registry + status enum. Spikes: (a) typescript-in-workerd — bundle + run `createProgram` with an in-memory host inside real workerd; resolves the **6.0.3 vs ~5.9.3 pin** and the **nodejs_compat** question; (b) QuickJS variant loading — singlefile-embed vs `import wasm + newVariant({ wasmModule })`.
-*Addresses features:* task intake skeleton, healthz, run registry/IDs. *Avoids pitfalls:* 1 (TS7), 3 (Node builtins), 13 (WASM loading), 14 (bundle/startup), 15 (`instanceId` from day one), 18 (error envelope). *Research flags:* STACK: "Not yet executed inside real workerd — first build task must confirm"; singlefile bundling is MEDIUM confidence. *Rationale for going first:* either spike failing invalidates the architecture — cheapest possible moment to learn that.
+### Phase 1: Target-client feasibility and protocol pin
+**Rationale:** Existing tests cover the Worker, not T3. Resolve the biggest uncertainty before investing in a full adapter.  
+**Delivers:** A recorded target T3 build/commit, protocol version, descriptor/auth/socket startup requirements, exact minimum RPC calls, and a working spike or explicit blocker.  
+**Addresses:** Discovery, protocol compatibility, acceptance definition.  
+**Avoids:** MCP/REST substitution, protocol drift, and a mock being misreported as T3 acceptance.  
+**Research flag:** Yes — requires access to the actual T3 app/runtime and version-matched source/client behavior.
 
-**Phase 2 — Type-check core (the thesis).** VFS + fully hand-rolled CompilerHost + minimal lib `.d.ts` set inlined as text + `Typechecker` interface + typescript-package impl + structured diagnostics formatter (flatten, line/col, dedupe, cap ~10) + `POST /typecheck` with wall-ms (+N-run median if cheap) + a trivial second impl (`transpile-only`/`noop`) to prove the seam. Include the timing-fidelity busy-loop micro-test here.
-*Addresses features:* structured diagnostics, in-memory VFS, `/typecheck` + stats, per-step timing foundation, typechecker seam (tsc-rs story). *Avoids pitfalls:* 2 (lib files), 3 (pure APIs only, dry-run bundle check), 9 (memoized lib SourceFiles), 16 (diagnostic hygiene), 19 (dual-clock timing). *Research flags:* verify `typecheckMs` ≠ 0 for real checks; decide builder-program/`oldProgram` reuse vs documented-deferred incremental.
+### Phase 2: Sidecar foundation, identity, pairing, and transport
+**Rationale:** Stable identity and security precede project/task operations; the Worker’s isolate identity and stateless routes cannot provide them.  
+**Delivers:** Separate local sidecar and Worker processes, unique stable configured environment IDs, descriptor, direct pairing/session authorization, scoped HTTP, and the target client’s authenticated WebSocket startup/probe.  
+**Addresses:** Identity, auth/pairing, minimal RPC transport, truthful base capabilities.  
+**Avoids:** Reusable static bearer tokens, volatile IDs, unauthenticated bridge access, and unsupported persistence claims.  
+**Research flag:** Yes — pairing, ticket formats, scopes, startup RPC sequence, and workerd bridge authentication need pinned-client validation.
 
-**Phase 3 — Sandbox executor.** Lazy QuickJS module init, fresh single-use context per execution, counter-based interrupt + deadline, memory limit + own budgets, max stack size, console shim, in-sandbox assertion harness (`vm.dump` results back), sync-only guest lint (reject `await`/`setTimeout`/`fetch`/imports), dispose discipline, DEBUG_SYNC leak test, `while(true){}` integration test returning structured timeout.
-*Addresses features:* safe sandbox execution under no-eval rules, in-sandbox assertion harness, structured sandbox failures (never thrown 500s). *Avoids pitfalls:* 4 (abort/poisoned module), 5 (infinite loops), 6 (memory accounting), 7 (asyncify reentrancy), 8 (host-eval grep in CI), minor handle-leak/console items. *Research flags:* hard requirement — limits precede any real loop run (FEATURES dependency graph).
+### Phase 3: Minimal project/thread/task vertical slice
+**Rationale:** Native environment value requires a real supported operation, not just a successful handshake.  
+**Delivers:** One T3-supported project/thread/task flow mapped to the bounded agent run, with explicit request-scoped/virtual workspace behavior and interruption/error handling. Add only the project semantics the pinned client requires.  
+**Addresses:** Projects, orchestration, real workerd execution, capability gating.  
+**Avoids:** Pretending the per-request VFS is a durable checkout or advertising terminal/filesystem operations that do not exist.  
+**Research flag:** Yes — exact RPC semantics, project minimum, and whether a virtual project can meet the target client contract remain unverified.
 
-**Phase 4 — Mock LLM + agent loop.** `LLMProvider` seam; stateful mock (broken-first-shot with fences + instant-green modes); OpenAI-compatible impl typed but untested; loop state machine with fail-fast typecheck gate, `maxIterations` (≤5), run-level deadline, windowed prompt history, stale-diagnostic early exit, transcript capture from iteration 1, full status enum (`green | typecheck-failed | tests-failed | sandbox-timeout | deadline-exceeded | maxed-out | internal-error`).
-*Addresses features:* multi-iteration loop with error feedback, iteration transcript, guardrails, deterministic mock, machine-readable status. *Avoids pitfalls:* 10 (messy output extraction), 11 (prompt bloat/non-convergence), 12 (too-perfect mock), residual 5/6 via source-size caps. *Research flags:* test asserting `iterations >= 2` for the broken-first-shot fixture.
+### Phase 4: Provider add/configuration path
+**Rationale:** Provider settings must be resolved as either true T3 provider integration or explicitly narrower Worker-internal LLM configuration.  
+**Delivers:** One named, supported provider path mapped securely to the Worker seam; for native T3 provider semantics, a client-side driver/extension and matching registration/settings flow are required. Prove mock configuration without credentials; treat real-provider execution as separately credential-gated.  
+**Addresses:** Provider selection/configuration and redaction.  
+**Avoids:** Calling `LLM_PROVIDER=openai` a T3 provider, arbitrary-driver promises, and secret leakage.  
+**Research flag:** Yes — confirm target T3 extension/customization route, cross-repository ownership, settings scopes, and secret resolution.
 
-**Phase 5 — Inspection, stats, demo.** `GET /agent/run/:id` (honest 404 with isolate-restart reason), `?download=1` artifact, read-time per-iteration diffs (no diff dep), `/typecheck` N-run median stats, `demo.sh` happy path, README documenting the tsc-rs seam (native-only, no WASM today), no-auth note, frozen-clock/memory caveats, `/healthz` boot self-test.
-*Addresses features:* run inspection endpoint, differentiators (stats, diffs, artifacts), tsc-rs context documentation (PROJECT active requirement). *Avoids pitfalls:* 15 (honest 404), 18 (curl `--max-time`, JSON-always). *Research flags:* defer SSE streaming and incremental program reuse (document as the tsc-rs payoff instead — FEATURES explicitly recommends this).
+### Phase 5: Two-instance acceptance and resilience
+**Rationale:** Only after the protocol, project operation, and provider path work independently can the stated milestone be credibly demonstrated.  
+**Delivers:** Two separate local workerd-backed environments connected concurrently in the actual T3 app, each with a distinct stable ID; verify pairing, correct routing, provider configuration, reconnect/error behavior, and secret isolation.  
+**Addresses:** Multi-environment acceptance, regression coverage, bounded resource behavior.  
+**Avoids:** Screenshots or fake clients being treated as proof, cross-instance state leakage, and production guarantees based on `wrangler dev`.  
+**Research flag:** Yes — actual T3 runtime and any real-provider credential are external prerequisites; absence means blocked/unverified, not passed.
 
-**Ordering rationale:** strict dependency chain (registry → VFS/checker → transpile/sandbox → loop → inspection endpoints); the two integration risks that could kill the design (typescript-in-workerd, QuickJS-in-workerd) are consumed as Phase 1 spikes before anything composes on them; sandbox guardrails land before the loop exists so the first real iteration is already bounded; `/typecheck` lands before the loop so its timings — the project's quantitative raison d'être — are measurable standalone from Phase 2 onward.
+### Phase Ordering Rationale
+
+- Pin the actual client/protocol before selecting RPC methods or building a compatibility façade.
+- Put identity/auth before project/task RPC; put a real task path before provider UI claims.
+- Keep environment protocol, sidecar state, Worker execution, and T3 provider registration as separate boundaries.
+- Do not add Durable Objects, Cloudflare production deployment, or persistent workspace features unless scope is deliberately changed; none is required for a local sidecar-backed demonstration.
+- A sidecar is the recommended architecture from ARCHITECTURE.md, but its process model and local direct pairing must be confirmed against the real T3 target. The native Environment has HTTP and WebSocket behavior regardless of where its adapter runs.
+
+### Research Flags
+
+Phases likely needing deeper research during planning:
+- **Phase 1:** Actual T3 build availability, client handshake, required startup RPC, target protocol pin.
+- **Phase 2:** Pairing/session lifecycle, WebSocket ticket and auth behavior, sidecar-to-Worker boundary.
+- **Phase 3:** Required project/thread surface and honest virtual workspace semantics.
+- **Phase 4:** Whether T3 accepts a custom provider driver/extension and how its secret/config flow reaches a local Worker.
+- **Phase 5:** Actual T3 app/runtime availability, dual-instance connection demonstration, and credential-gated real-provider test.
+
+Phases with standard patterns (skip research-phase only after Phase 1 pins the target):
+- **Phase 2:** Worker/sidecar HTTP boundaries, scoped auth patterns, stable configured IDs.
+- **Phase 5:** Local process orchestration and regression tests; not actual T3 compatibility itself.
 
 ## Confidence Assessment
 
-| Area | Level | Notes |
-|---|---|---|
-| Stack | HIGH | All versions verified via npm registry + tarball inspections; TS-7-is-native confirmed by packing the tarball. Residual MEDIUM: typescript@6.0.3 bundled but not yet *executed* inside real workerd; singlefile QuickJS bundling unconfirmed. |
-| Features | HIGH | Landscape grounded in official docs (Cloudflare Sandbox/Agents, Vercel, e2b, quickjs-emscripten, TypeScript-Website). MEDIUM: tsc-rs ~11x/1.6x figures are secondhand (announcement video) — context, not load-bearing. |
-| Architecture | HIGH | Patterns from official sources (`@typescript/vfs`, quickjs-emscripten Cloudflare example, Workers limits/security docs). MEDIUM: counter-based interrupt under frozen `Date.now()` is a documented-docs inference, not benchmarked. |
-| Pitfalls | HIGH | QuickJS issues #60/#269/#271/#219 have repros (#271 reproduced on workerd); TS lib/host pitfalls maintainer-acknowledged. MEDIUM: timing-fidelity behavior (Pitfall 19) shifts across runtime versions — verify on the pinned workerd. |
+| Area | Confidence | Notes |
+|------|------------|-------|
+| Stack | LOW | Existing Worker stack is well evidenced, but T3 compatibility is untested; research explicitly rates this LOW and package reuse is unsuitable. |
+| Features | MEDIUM | Official T3 source/docs establish terminology and broad expectations; minimal viable RPC/project/provider scope is unresolved. |
+| Architecture | MEDIUM | Sidecar boundary fits current constraints and source evidence, but no actual client or local workerd T3 WebSocket integration was exercised. |
+| Pitfalls | LOW | Strongly grounded in official sources and project limits, but upstream source is moving and no end-to-end target validation occurred. |
 
-## Gaps to Address
+**Overall confidence:** LOW — official-source inspection is useful for planning but does not demonstrate interoperability.
 
-1. **TypeScript pin conflict (decision required, build-phase spike):** STACK recommends `typescript@6.0.3` (tarball-verified pure JS, "maintained end of the JS line," API-identical for our use; 5.9.3 as fallback) while PITFALLS says pin `typescript@~5.9.3` (measured 8.7MB + 3.3MB libs). Both agree TS 7.x is native-only and forbidden. The planner must pick one and verify in the Phase 1 spike (bundle + in-workerd `createProgram` + lib resolvability), with a boot-time version/API assertion either way so an accidental upgrade fails loudly.
-2. **QuickJS variant packaging conflict (spike):** STACK recommends `@jitl/quickjs-singlefile-browser-release-sync` (WASM base64-embedded → no runtime `.wasm` resolution; MEDIUM confidence on exact bundling); ARCHITECTURE/PITFALLS follow the official Cloudflare example — copy the `.wasm` into `src/`, `import wasm from './quickjs.wasm'`, `newVariant(base, { wasmModule })`. Same sync engine either way; wasmfile-import is the documented fallback. Phase 1 spike decides.
-3. **nodejs_compat vs compatibility_date:** STACK's config deliberately omits `nodejs_compat` (so typescript's `isNodeLikeSystem()` guard stays false); PITFALLS notes nodejs_compat is *default-on* at compatibility_date ≥ 2026-08-04 — which STACK's pinned `2026-09-01` exceeds. Verify in the spike whether the flag is actually off at that date and whether typescript's Node sys branch activates; the pure-APIs-only + fully-hand-rolled-host rule is the safety net regardless.
-4. **CompilerHost construction style (minor conflict):** ARCHITECTURE's snippet patches `ts.createCompilerHost(options)` overrides; PITFALLS 3 says never touch `ts.createCompilerHost` and hand-roll the complete host object. Conservative choice: fully hand-rolled; spike confirms which works under the pinned TS version.
-5. **Testing posture (decide up front, Pitfall 17):** vitest-plugin in-workerd tests (STACK, current renamed package) vs curl-against-`wrangler dev` primary E2E (PITFALLS). Suggested resolution: pure-Node unit tests + curl-script E2E as primary, at most one vitest-plugin end-to-end smoke; record the decision before writing tests.
-6. **Timing fidelity in workerd (Pitfall 19, medium confidence):** frozen `Date.now()` during sync execution may make `typecheckMs` read ~0. Phase 2 must include the busy-loop micro-test and the dual-clock (`performance.now()` + `Date.now()`) strategy before trusting any headline numbers.
-7. **Memory headroom unmeasured:** TS (~10MB bundled) + QuickJS WASM + per-iteration AST churn inside the shared 128 MB isolate is risk-flagged, not measured. Prototype-scale acceptable; log `computeMemoryUsage()` in dev and watch for isolate-eviction 404s (Pitfall 6/15 detection).
-8. **CPU-limit applicability:** free-plan 10 ms/request is production-only — `wrangler dev` does not enforce it (official), so local latency measurement works; note in docs so nobody "fixes" a non-problem locally.
+### Gaps to Address
+
+- **Actual T3 target:** Obtain and pin a runnable T3 app/runtime build. Without it, native connection, pairing, provider settings, and two-instance acceptance cannot be verified.
+- **Architecture disagreement:** STACK.md considers Durable Objects; project scope rules out durable storage. Prefer the sidecar for local state, and explicitly revisit if requirements demand Worker-only hosting or durable state.
+- **Provider meaning:** Confirm whether milestone acceptance means a registered T3 coding-agent provider or only configuring the Worker’s internal LLM backend. Do not equate them.
+- **Project semantics:** Confirm the minimum project/thread operations demanded by the chosen T3 client; current VFS is per-request and cannot substantiate persistent files.
+- **External credentials/reachability:** Actual provider execution needs a valid provider API credential. T3 Connect or a publicly reachable deployment additionally needs its own account/tunnel/deployment setup; these are not prerequisites for a same-machine direct local demo.
+
+## Sources
+
+### Primary (HIGH confidence for source-level contract facts; not interoperability)
+- T3 Code `v0.1.7` release and `packages/contracts/src/environment.ts`, `environmentHttp.ts`, `auth.ts` — candidate protocol v2, descriptor, routes, and auth schemas.
+- T3 Code source snapshot `c6ca6056309904f89b90b6055d797973be0a0939` — RPC client/session, server auth/WebSocket, project/filesystem contracts, provider registration and UI behavior.
+- Cloudflare Workers, WebSockets, Durable Objects, local development, Node compatibility, and limits documentation — runtime constraints and local-vs-deployed distinctions.
+
+### Secondary (MEDIUM confidence)
+- Repository evidence: `package.json`, `wrangler.jsonc`, `src/index.ts`, `src/agent/provider.ts`, `src/shell/shell.ts`, `.planning/PROJECT.md`, and `.planning/STATE.md` — current runtime, internal provider seam, request-local VFS, and milestone constraints.
+
+### Tertiary (LOW confidence / requires validation)
+- Researcher interpretation of the minimum viable T3 RPC/project slice and suitability of the proposed host-side sidecar; no target T3 client has yet exercised this design.
+
+---
+*Research completed: 2026-11-09*  
+*Ready for roadmap: yes, with target-client feasibility as the first gate*

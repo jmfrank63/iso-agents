@@ -1,200 +1,325 @@
-# Domain Pitfalls
-**Domain:** in-isolate coding agent runtime (workerd + tsc-js + quickjs-wasm + LLM loop) | **Researched:** 2026-10-10
+# Pitfalls Research
 
----
+**Domain:** T3 Code remote Environment protocol hosted by a stateless Cloudflare workerd Worker  
+**Milestone:** v12 — T3 Environment integration  
+**Researched:** 2026-11-09  
+**Confidence:** LOW — the confidence-classification seam returned LOW for webfetch even when checking first-party material. The observations below are grounded in the linked T3 Code `main` contracts/server/client sources and Cloudflare documentation as fetched on this date, but they are a moving upstream snapshot, not an end-to-end validation against a released T3 app. Pin the exact T3 Code build/commit used for implementation and repeat the compatibility checks against it.
+
+> **Scope and feasibility boundary:** `.planning/STATE.md` identifies v12 as the active planning milestone and has no phases defined yet. The “Phase to address” entries below are proposed roadmap owners, not existing phase numbers. The current service is a stateless Worker with no Node compatibility, host filesystem, durable state, or environment-server behavior; its QuickJS WASM sandbox is for guest execution, not a T3 environment runtime. These are architectural constraints, not details to paper over with optimistic capability flags.
 
 ## Critical Pitfalls
 
-### Pitfall 1: `npm i typescript` no longer installs the pure-JS compiler (TS 7 is native-only)
-**What goes wrong:** As of Oct 2026, `npm install typescript` resolves to TypeScript **7.0.2** (verified: `dist-tags.latest = 7.0.2`), which ships native platform binaries (`@typescript/typescript-linux-arm64`, 26MB) and **no `lib/lib.*.d.ts` files**. There is no WASM build.
-**Why it happens:** The TS 7 line (tsgo/tsc-rs era) replaced the npm package's default with the native compiler; the wiki carries a banner that the compiler API described applies to "TypeScript 6.0 and earlier."
-**Consequences:** In workerd you cannot spawn native child processes — the in-isolate type-check plan silently dies at integration time. Even the "parse a string" path fails because lib declarations are absent.
-**Prevention:** Pin `typescript@~5.9.3` explicitly in package.json (measured: 8.7MB `typescript.js` + 3.3MB of `lib.*.d.ts`). Document why the pin exists so nobody "upgrades" it. Keep the `Typechecker` interface seam (already planned) so tsc-rs can slot in later.
-**Detection:** `node -e "console.log(require('typescript/package.json').version)"` at CI/boot; a boot-time assertion that `ts.createProgram` exists and `lib.es5.d.ts` contents are resolvable from the VFS.
+### Pitfall 1: Treating T3’s Environment interface as a generic HTTP/MCP endpoint
 
-### Pitfall 2: Missing default lib files — `getDefaultLibFileName` is a *name*, not a path, and there is no filesystem behind it
-**What goes wrong:** With target `ES2020`, the compiler asks the host for `lib.es2020.full.d.ts` → transitively `lib.es5.d.ts`, `lib.dom.d.ts`, etc. A naive in-memory host returns `undefined` from `getSourceFile`/`readFile` for these, and every program fails with TS2318/TS2688 ("Cannot find lib definition") plus cascading "Cannot find name 'Promise'/'console'/'Math'" errors.
-**Why it happens:** `getDefaultLibFileName(options)` returns a bare filename like `lib.esnext.full.d.ts` — the host is responsible for resolving it to contents (confirmed confusion in microsoft/TypeScript#35318). `ts.sys` / `ts.createCompilerHost()` assume a real filesystem, which doesn't exist in a workerd isolate.
-**Consequences:** Type-check is useless: every run reports hundreds of phantom errors, the agent loop "fixes" non-bugs, iterations never go green.
-**Prevention:** Inline the lib `.d.ts` contents at build time (esbuild text loader / `?raw` imports) into a module-level `Map<string, string>`; implement a custom `CompilerHost` where `getSourceFile` reads only from the VFS + this lib map; `getDefaultLibFileName` returns the key you put in the map. Restrict to the minimal set: `lib.es5.d.ts` (216KB) + `lib.es2015.d.ts` (+~1.9MB if you include `lib.dom`); skip `lib.dom.d.ts` (1.8MB) and `.full` variants (pull DOM/WebWorker) unless tasks need them. Configure `lib` in `CompilerOptions` explicitly rather than relying on `target` defaults.
-**Detection:** `POST /typecheck` on a trivial `const x: number = "a"` — if you see "Cannot find lib definition" or "Cannot find name 'console'", the lib mapping is broken.
+**What goes wrong:** A Worker returns a health response or an MCP tool endpoint and is called a T3 Environment, but T3 Code cannot discover, authorize, or use it as an environment. T3’s current contracts define a descriptor at `/.well-known/t3/environment`, auth and pairing HTTP endpoints, protocol-versioned orchestration routes, and additional project, access, and other environment APIs. An MCP endpoint alone does not satisfy those contracts.
 
-### Pitfall 3: Bundling `typescript` into a Worker trips over Node built-ins and the default host
-**What goes wrong:** `typescript.js` references `fs`, `path`, `os`, `perf_hooks` (inside `ts.sys`/`getNodeSystem`). esbuild/wrangler either fails resolution, or — with `nodejs_compat` (default at compatibility date ≥ 2026-08-04) — resolves them to workerd natives/unenv polyfills where calling anything throws `[unenv] ... is not implemented` or reads a filesystem that doesn't exist. Accidentally calling `ts.createCompilerHost()` or `ts.sys.*` at runtime then explodes or returns garbage.
-**Why it happens:** The package detects its environment lazily; workerd looks Node-like enough under `nodejs_compat` to take the wrong branch.
-**Consequences:** Build-time bundler errors, or runtime crashes deep inside tsc on first type-check.
-**Prevention:** Only use pure APIs (`createProgram`, `createSourceFile`, `transpileModule`, `flattenDiagnosticMessageText`); never touch `ts.sys`, `ts.createCompilerHost`, `ts.getDefaultLibFilePath` (it queries the real fs). Provide a **complete** host: `getSourceFile`, `fileExists`, `readFile` (return `undefined` for unknown paths — that's the correct "not found" signal), `directoryExists` → false, `readDirectory` → [], `getCurrentDirectory` → "/", `getCanonicalFileName` → identity, `getNewLine` → "\n", `useCaseSensitiveFileNames` → true, `writeFile` → discard or write to VFS. Keep `noEmit: true` for checks. Verify `wrangler deploy --outdir --dry-run` bundle size stays sane (~12MB total expected, well under the 64MiB limit).
-**Detection:** Bundle-size line in `wrangler dev` startup output; a boot-time `/healthz` self-test that type-checks one known-good snippet through the custom host.
+**Why it happens:** “Remote environment” sounds like a URL to call. The actual contract is split among versioned schemas, endpoints, authentication, and advertised capabilities; checking one successful HTTP response hides missing handshakes and follow-on operations.
 
-### Pitfall 4: QuickJS guest stack overflow or heavy allocation aborts the entire WASM module — uncatchable, and dispose-after-the-fact aborts again
-**What goes wrong:** Guest code with deep recursion (`RangeError: Maximum call stack size exceeded` at the WASM layer) or ~100k+ object allocations inside a promise job leaves the runtime un-freeable: a later `context.dispose()`/`vm.dispose()` throws `Aborted(Assertion failed: list_empty(&rt->gc_obj_list) ... JS_FreeRuntime)` (issues justjake/quickjs-emscripten#60, #269). `abort()` in WASM is not a catchable JS error.
-**Why it happens:** QuickJS internal invariants are violated by stack exhaustion / GC-during-job; Emscripten abort tears down the whole module instance.
-**Consequences:** The request dies with an opaque 500; if you cached one QuickJS module/context at module scope, **every subsequent request** on that isolate fails too — the prototype looks randomly bricked.
-**Prevention:** `runtime.setMaxStackSize(...)` (e.g. 320KB–1MB) so guest recursion throws a catchable QuickJS error before native overflow; create a **fresh context (or runtime) per sandbox execution** and dispose it in a `finally`; never reuse a context that errored; keep the module-level `QuickJSWASMModule` (that's safe to reuse) but treat contexts as single-use. Constrain generated code style in the prompt (no deep recursion).
-**Detection:** Any log containing `Aborted(` or `RuntimeError: unreachable` — treat the sandbox instance as poisoned and rebuild it (or accept isolate re-creation) rather than retrying on the same context.
+**How to avoid:** At the start of the integration phase, pin a T3 Code release/commit and make a contract inventory from its contracts package and matching server/client implementation. Implement one vertical path with the actual client: discovery → descriptor decode → auth/pair → authenticated request → live operation. Use the official schemas/fixtures where practical. Do not claim compatibility because a locally authored client accepts the Worker’s own JSON.
 
-### Pitfall 5: Infinite guest loops — the interrupt handler is the only defense, and it has gaps
-**What goes wrong:** `evalCode` is fully synchronous and blocks the workerd request until it returns. Without an interrupt handler, a generated `while(true){}` hangs the request forever (no wall-clock timeout in local dev). Even with `setInterruptHandler`/`shouldInterruptAfterDeadline`, the handler is only polled at loop back-edges/function entries — a single long built-in operation (e.g. `new Array(1e9) + ''`) never yields to it and can run for tens of seconds (issue #219), and interruption of long async-inside-promise runs is unreliable (#211).
-**Why it happens:** workerd gives the isolate the CPU; QuickJS is a cooperative interpreter; built-in algorithmics don't poll.
-**Consequences:** Hung requests, unreadable curl sessions, and in production the CPU-limit kill (error 1102) instead of a clean error.
-**Prevention:** Always pass `shouldInterrupt: shouldInterruptAfterDeadline(Date.now() + N)` (e.g. 1000–2000ms per execution) or `runtime.setInterruptHandler` with a deadline; set `memoryLimitBytes`/`runtime.setMemoryLimit` as a secondary backstop; cap generated source size (e.g. 20KB) and iteration count (e.g. 5) so total worst-case wall time is bounded; keep guest strictly synchronous (see Pitfall 7) so there are no promise jobs to leak time through. Accept the documented residual risk on pathological built-ins (prototype-scale inputs make them improbable).
-**Detection:** Integration test with a literal `while(true){}` guest must return a structured timeout error within deadline + ε; alert if any single request exceeds ~2× the sum of your budgets.
+**Warning signs:** Only `/healthz` works; a hand-written curl test succeeds but T3 does not list the environment; the implementation has no `/.well-known/t3/environment` descriptor or auth flow; project setup or websocket-ticket requests fail after pairing.
 
-### Pitfall 6: Memory accounting — 128MB isolate limit is shared JS+WASM, and `setMemoryLimit` under-enforces
-**What goes wrong:** `runtime.setMemoryLimit(N)` only refuses a *single* allocation larger than N for strings/typed arrays — the running total doesn't advance for them, so a guest can reach gigabytes under a small limit (issue #271, reproduced **on workerd** via vitest-pool-workers). Simultaneously, tsc program churn (each `createProgram` parses lib `.d.ts` + builds ASTs) accumulates on the JS side. When the isolate crosses 128MB, workerd lets in-flight requests finish and creates a **fresh isolate** — your module-scope run store is silently wiped.
-**Why it happens:** QuickJS malloc-limit accounting gap (#271, open at 0.32.0); JS heap and WASM heap both count against the per-isolate 128MB (Cloudflare limits doc).
-**Consequences:** `GET /agent/run/:id` starts returning 404 mid-session; OOM manifests as error 1102 in production.
-**Prevention:** Treat `setMemoryLimit` as best-effort only: enforce your own budgets (source ≤ 20KB, spec/assertions ≤ 50KB, iterations ≤ 5); fresh context per execution; memoize parsed lib SourceFiles across iterations (see Pitfall 9) and drop each iteration's program; optionally sample `runtime.computeMemoryUsage()` and rebuild the context past a threshold.
-**Detection:** Sudden loss of in-memory state between requests without a file change = isolate eviction; log `computeMemoryUsage().memory_used_size` per run in dev.
-
-### Pitfall 7: Guest async / asyncify — keep the sandbox synchronous or suffer reentrancy crashes
-**What goes wrong:** Tempting to run the transpiled guest with `async`/`await` support via the ASYNC variants. Asyncify builds are 2× larger (1MB vs 492KB wasm measured) and slower; only **one** suspension can be in flight — a reentrant host call that suspends again crashes the module; guest code awaiting anything needs you to manually pump `runtime.executePendingJobs()` after every settlement or you deadlock; and interruption of long promise chains is unreliable (#211).
-**Why it happens:** QuickJS's C API is synchronous; asyncify rewrites the whole WASM module with single-suspension semantics.
-**Consequences:** Deadlocked or aborted requests; timing numbers polluted.
-**Prevention:** Use the **sync release variant** (`@jitl/quickjs-wasmfile-release-sync`); generate guests as plain functions returning values (or a `results` array); forbid `await`/`setTimeout`/`fetch` in guest code (spec + lint of the source before transpile); provide no async APIs in the guest globals — only `console`, `JSON`, `Math`, assertion hooks.
-**Detection:** A grep/lint step rejecting guest sources containing `await `, `=> new Promise`, `setTimeout`, `importScripts`, `fetch(`.
-
-### Pitfall 8: workerd forbids host dynamic eval — don't design around it, sandbox for real
-**What goes wrong:** The natural shortcut "transpile then `eval`/`new Function` the output in the host isolate" is impossible: workerd blocks `eval()`/`new Function(string)` (the only escape hatch, `allow_eval_during_startup`, covers *startup* only — request-time code-gen throws). `node:vm` is a non-functional stub module.
-**Why it happens:** Workers security model (code injection / Spectre mitigations).
-**Consequences:** Any architecture that assumes host eval fails at first execution; also means QuickJS-WASM is not optional, it's the only path.
-**Prevention:** Route all generated-code execution through QuickJS; cross the boundary with JSON-serializable data only (`vm.dump` produces plain JS values — no handles, no functions, no class instances). Import nothing from the guest side; expose only whitelisted host functions (assertion recorder) via `vm.newFunction`.
-**Detection:** Any `eval`/`new Function`/`require('node:vm')` in the codebase = design bug; grep in CI.
-
-### Pitfall 9: Recreating `createProgram` from scratch every iteration — latency and memory churn kill the loop
-**What goes wrong:** A fresh `ts.createProgram` per agent iteration re-parses the lib declarations (2–3MB of `.d.ts`) and rebuilds all ASTs; combined with QuickJS's WASM heap this burns hundreds of ms per check and piles garbage onto a 128MB budget. Developers also reach for `createWatchProgram`/`LanguageService` machinery that assumes `ts.sys` and timers.
-**Why it happens:** The compiler API defaults to a cold program; nothing tells you the builder API exists.
-**Consequences:** Type-check dominates loop time (the exact thing the tsc-rs narrative says must not happen); memory pressure → isolate eviction (Pitfall 6).
-**Prevention:** Keep a module-level cache of lib `SourceFile`s (memoize `getSourceFile` for lib names — they never change). Use `ts.createSemanticDiagnosticsBuilderProgram` + pass `oldProgram` back into the next `createProgram` call so unchanged files (the libs!) are reused (documented "BuilderProgram" strategy in the TS wiki). Type-check only the single generated file, with `noEmit: true`. Use `transpileModule` (not program emit) for the JS output — it's a string→string transform and deliberately skips type-checking you already did.
-**Detection:** The `/typecheck` endpoint's timing (a project requirement) — compare first vs repeated checks; if repeated checks aren't meaningfully faster and stable, caching isn't working.
+**Phase to address:** **Proposed Phase 1 — Protocol compatibility and T3-client smoke test.** This is the first gate, before provider UI or project feature work.
 
 ---
 
-## Moderate Pitfalls
+### Pitfall 2: Confusing release versions with protocol versions or silently drifting from upstream
 
-### Pitfall 10: LLM output isn't clean code — markdown fences, prose, and non-JSON payloads
-**What goes wrong:** Real providers wrap code in ```` ```ts ```` fences (sometimes ```` ```typescript ````, sometimes with a filename line), prepend explanations, or return malformed JSON when asked for structured output.
-**Why it happens:** Chat-completion models are conversational by default.
-**Consequences:** Type-check of fence markers → syntax error at line 1; loop wastes iterations "fixing" the fence.
-**Prevention:** Robust extraction: try strict JSON parse → fallback to regex for fenced block (```` ```(?:ts|typescript)?\n([\s\S]*?)``` ````) → fallback to first/last heuristic; strip shebang-like annotation lines; feed extraction failures back as a normal iteration error so the mock and real provider exercise the same path. Have the mock provider emit a fenced first iteration deliberately.
-**Detection:** Unit tests over a fixture set of ugly LLM responses.
+**What goes wrong:** The integration compares a T3 app semver/build string to a protocol number, assumes the protocol is permanently version 1, omits protocol metadata, or accepts request shapes that were never negotiated. T3 Code’s public contract source fetched for this research declares `ORCHESTRATION_PROTOCOL_VERSION = 2`, the text value `2`, and `x-t3-orchestration-protocol: 2` for protocol-2 operations. The descriptor also has a server version and an orchestration-protocol version; these are different fields and describe different compatibility dimensions.
 
-### Pitfall 11: Prompt bloat and infinite fix loops across iterations
-**What goes wrong:** Each iteration appends diagnostics + prior code to the prompt; context grows quadratically, and the agent cycles on the same error forever (or oscillates).
-**Why it happens:** Naive "add to history" loop design; no exit criteria.
-**Consequences:** Token cost, CPU cost, unbounded request duration.
-**Prevention:** Window the history (keep spec + current code + last diagnostics only); hard `maxIterations` (5 is plenty for prototype tasks); early-exit on zero diagnostics + all assertions pass; **stale-loop detection** — if the normalized diagnostic set (code+line+message hash) is identical two iterations in a row, break with a structured "not converging" result.
-**Detection:** Loop telemetry per run: `iterations`, `lastErrorHashes` — any run hitting `maxIterations` in tests should be reviewed, not expected.
+**Why it happens:** Protocol versioning and app release versioning are easy to conflate. The repository’s `main` changes frequently, and an implementation copied from an older issue or stale build can still compile while having incompatible request/response semantics.
 
-### Pitfall 12: Mock provider that's too perfect
-**What goes wrong:** A mock that returns the correct program on iteration 1 never exercises diagnostics feedback, retry, or fence extraction — the loop's actual deliverable is untested.
-**Why it happens:** Mock written to make demos green.
-**Consequences:** False confidence; real provider integration surprises.
-**Prevention:** Script the mock with at least two behaviors (broken-first-shot mode: reference error + fence wrapping; instant-green mode) selected by request flag; assertions in the demo task should require sandbox output, not just a clean type-check.
-**Detection:** A test asserting `iterations >= 2` for the broken-first-shot scenario.
+**How to avoid:** Treat the linked `main` snapshot as research only. Record the supported T3 build and source commit in the phase plan, extract the protocol version and required headers from that exact revision, and add contract tests for descriptor parsing, header requirements, and unknown/optional fields. Return a clear incompatibility error for unsupported required protocol versions; do not silently relabel a newer contract as v2. Keep any capability negotiation separate from the protocol version.
 
-### Pitfall 13: WASM loading in workerd — you cannot fetch the `.wasm` at runtime
-**What goes wrong:** Default quickjs-emscripten variants load the WASM file via `fs.readFile`/`new URL(...)` — both forbidden in Workers ("that's forbidden in Cloudflare workers", official example comment). Instantiation fails with a confusing loader error.
-**Why it happens:** workerd has no filesystem and restricts dynamic loads.
-**Consequences:** Sandbox never initializes.
-**Prevention:** Copy the variant pattern from `examples/cloudflare-workers/src/index.mts`: `import wasmModule from './quickjs.wasm'` (esbuild/wrangler turns it into a `WebAssembly.Module` binding) and pass `newVariant(baseVariant, { wasmModule })` to `newQuickJSWASMModuleFromVariant`. Initialize lazily inside the first request (`QuickJS ??= await ...`) — don't do heavy top-level work.
-**Detection:** Boot-time self-test on `/healthz` that evaluates `"1+1"` in a throwaway context.
+**Warning signs:** `serverVersion` is hard-coded as an arbitrary label; header values are duplicated as strings across handlers; a protocol update breaks pairing or snapshots without a compile/test failure; tests use only the repository’s current branch.
 
-### Pitfall 14: Startup time and bundle size
-**What goes wrong:** Parsing the 8.7MB `typescript.js` plus inlined lib sources at global scope risks the 1s "Script startup exceeded CPU time limit" (prod, error 10021) and slows `wrangler dev` restarts; total bundle ~11–12MB (tsc-js 8.7 + libs 2–3 + quickjs wasm 0.5) is fine vs the 64MiB cap but is a fixed cost per isolate.
-**Why it happens:** Heavy module-scope imports.
-**Consequences:** Slow cold starts; in prod, deploy rejection.
-**Prevention:** Lazy-init both tsc artifacts (first type-check) and QuickJS (first execution); keep lib inlining to the minimal set; check with `wrangler deploy --dry-run --outdir`.
-**Detection:** `wrangler check startup` / observed `wrangler dev` reload latency.
-
-### Pitfall 15: Global-scope state (run store) is best-effort, and `wrangler dev` resets it behind your back
-**What goes wrong:** A module-level `Map` for runs works until workerd evicts the isolate (memory pressure, runtime update — production gives ~30s grace then terminates), or until wrangler dev hot-reloads on file save. `GET /agent/run/:id` then 404s for a run that "succeeded" moments ago.
-**Why it happens:** Isolates are ephemeral; local dev restarts the worker on every save.
-**Consequences:** Confusing test failures that look like logic bugs.
-**Prevention:** Accept it (prototype scope) but make the API honest: 404 with a JSON body `{ error: "run not found (isolate may have restarted)" }`; log isolate restarts; never persist anything requiring durability in module scope.
-**Detection:** `/healthz` includes an `instanceId` (random per isolate boot) so you can tell when you're talking to a fresh isolate.
-
-### Pitfall 16: Diagnostics handling — nested message chains, duplicates, and useless lib noise
-**What goes wrong:** `diagnostic.messageText` can be a linked chain (`DiagnosticMessageChain`); `getPreEmitDiagnostics` returns lib-file errors and repeats across categories; positions are offsets, not line/col.
-**Why it happens:** Compiler API returns raw structures (wiki).
-**Consequences:** Garbage feedback to the LLM → wasted iterations.
-**Prevention:** Always `ts.flattenDiagnosticMessageText(d.messageText, "\n")`; use `ts.getLineAndCharacterOfPosition(d.file, d.start)` for line/col; filter/skip diagnostics whose `file` is a lib file (shouldn't exist if Pitfall 2 is fixed — if they do, fix the host, don't filter); dedupe by `code:start:message`; cap reported diagnostics (~10) and include the generated source line text in the feedback.
-**Detection:** Snapshot-test the formatter: one known-bad snippet → exact expected message list.
-
-### Pitfall 17: Testing with vitest-pool-workers
-**What goes wrong:** Known integration issues: dynamic `import()` inside `export default { fetch }` handlers doesn't work under the pool; module resolution of SSR-ish packages needs `deps.optimizer`; coverage is Istanbul-only; global setup files run in Node, not workerd. WASM itself works under the pool (quickjs issue #271 was reproduced there), so the sandbox is testable — but the friction is real.
-**Why it happens:** The pool runs tests inside real workerd with esbuild analysis.
-**Consequences:** Hours lost to config archaeology for a prototype.
-**Prevention:** Prefer plain integration tests: script `wrangler dev` + `curl` (with `--max-time`) against `/healthz`, `/agent/run`, `/typecheck` and assert JSON; if using vitest, keep unit tests (formatter, extractor, mock LLM) pure-Node and reserve pool-workers tests for one end-to-end smoke.
-**Detection:** N/A — decide up front and record it.
-
-### Pitfall 18: HTTP edge cases
-**What goes wrong:** (a) Unhandled exception in `fetch` → workerd's dev error page (HTML, not JSON); (b) no JSON body limit enforced by default (Cloudflare's 100MB cap is far above sanity) → a huge body can OOM the isolate; (c) curl defaults have no useful timeout against a hung request (Pitfall 5); (d) CORS headers absent — fine for curl, breaks any future browser client.
-**Why it happens:** Prototype-mode assumptions.
-**Prevention:** Wrap the whole handler in try/catch returning `{ error }` with 500 JSON (include `instanceId`); reject bodies > ~1MB with 413; always `await request.json()` inside try (malformed JSON → 400); add `--max-time 30` to all documented curl commands; add permissive CORS headers only if a browser client becomes real.
-**Detection:** curl tests for: malformed JSON body, oversized body, and a guest that throws — all must return structured JSON, never HTML.
-
-### Pitfall 19: Time measurement fidelity in workerd
-**What goes wrong:** workerd historically advances `Date.now()` only across I/O and clamps/fakes timers for determinism; CPU-only stretches (a whole type-check!) may not advance the clock, distorting the per-step timings this project exists to produce. Local dev also forces `TZ=UTC` (documented) — surprising but harmless.
-**Why it happens:** Determinism + Spectre mitigation in the runtime.
-**Consequences:** Type-check or sandbox steps reporting ~0ms, or suspiciously equal timings.
-**Prevention:** Record both `Date.now()` deltas and `performance.now()` deltas per step; treat numbers as relative/comparative (mock vs iteration counts), not absolute; verify timing granularity with a busy-loop micro-test in `wrangler dev` early in the project. (Confidence: medium — behavior has shifted across runtime versions; verify on your pinned workerd.)
-**Detection:** If `typecheckMs` is exactly 0 for a real check, the clock isn't advancing — switch measurement strategy.
+**Phase to address:** **Proposed Phase 1 — Protocol compatibility and T3-client smoke test.** Re-run the check in any later phase that changes contracts.
 
 ---
 
-## Minor Pitfalls
+### Pitfall 3: Advertising capabilities the Worker cannot actually fulfill
 
-**Handle leaks in QuickJS API use** — every `newString`/`getProp`/`unwrapResult` returns a handle needing `.dispose()`; `vm.dispose()` throws `RuntimeError` (or aborts, see #269) on leaks. *Prevention:* use `Scope.withScope` or `Lifetime.consume` everywhere; develop against the `DEBUG_SYNC` variant where `assertNoMemoryAllocated()` finds leaks, ship the release variant.
+**What goes wrong:** The environment descriptor advertises a capability to make T3 show an operation, while the implementation returns placeholders, silently drops mutations, or fails on the first invocation. T3’s descriptor includes many individually optional capabilities, and the contract comments describe compatibility behavior where older servers may ignore, omit, or drop data. Treating the descriptor as decorative creates misleading UI and potentially destructive behavior.
 
-**Console doesn't exist in the guest** — QuickJS provides no `console`; guest `console.log` throws ReferenceError. *Prevention:* shim `console.log/info/error` via `vm.newFunction` + `vm.dump` into a per-run buffer; cap captured output (e.g. 8KB) and return it in the run result.
+**Why it happens:** Copying the desktop/server capability list looks like the fastest way to appear complete. Teams also mistake protocol compatibility for feature completeness, or interpret an optional field as safe to set true without implementing its contract.
 
-**`getQuickJS()` is async; `getQuickJSSync()` only after first await** — calling the sync accessor before initialization throws. *Prevention:* one module-level `readyPromise`; every entry point `await`s it.
+**How to avoid:** Start from an explicit allowlist of operations implemented end-to-end. Omit unsupported optional capability keys (or set them false where the contract requires a boolean); never copy the upstream server’s broad descriptor. Tie each advertised flag to a contract test that exercises the operation against the Worker. For fields whose absence means “older server” behavior, test that the T3 client degrades safely rather than relying on undocumented fallback semantics.
 
-**Module resolution inside guest transpilation** — generated code with `import`/`require` will fail (no loader in QuickJS sync variant). *Prevention:* require self-contained single-file programs in the spec; lint-reject imports in guest sources; return a friendly diagnostic when the transpiled output contains module syntax.
+**Warning signs:** Descriptor values are all `true`; no tests map capability names to server handlers; T3 presents filesystem, terminal, source-control, provider-management, or lifecycle UI for handlers that do not exist; unknown capability fields are swallowed without compatibility tests.
 
-**Subrequest/connection limits (6 simultaneous waiting-for-headers; 50/request free)** — irrelevant for the mock provider, bites only when the real provider is enabled under load. *Prevention:* one LLM fetch per iteration, sequential — never parallel per run.
-
-**Port/login friction** — `wrangler dev` binds 8787 by default and can sit on a stale port after a crash; the first request after a big edit pays recompile latency, which pollutes timings. *Prevention:* `--port` pinning; warm-up request before measuring; document curl base URL.
+**Phase to address:** **Proposed Phase 1 — Protocol compatibility and T3-client smoke test** for the initial allowlist; **Proposed Phase 3 — Provider integration** for provider capability claims; **Proposed Phase 4 — Project/filesystem feasibility** before exposing project capabilities.
 
 ---
 
-## Phase-Specific Warnings
+### Pitfall 4: Using isolate-local randomness as stable environment identity
 
-| Phase Topic | Likely Pitfall | Mitigation |
+**What goes wrong:** `environmentId` is generated when the module loads or per request. A restart, deployment, hot reload, or routing to a different isolate creates a new identity. Conversely, two logical environments may share an ID and become indistinguishable in T3. Identity churn can orphan pairings and saved connections; identity collision can route operations to the wrong instance.
+
+**Why it happens:** The current Worker already uses an isolate `instanceId` for diagnostics, and a random UUID appears to solve uniqueness. It does not provide durable identity across isolate replacement or a stable identity across requests.
+
+**How to avoid:** Separate diagnostic isolate-instance identity from T3 environment identity. For a constrained local demonstration, provision a distinct, explicit stable ID per Worker deployment/configuration and reject missing or duplicate IDs at startup. For durable deployments, persist identity and pairing/session state in a store with explicit consistency semantics. Do not infer identity from hostnames, request headers, or the current isolate. Add tests proving each of two Worker instances remains distinct through concurrent requests and process restart.
+
+**Warning signs:** Descriptor IDs change between calls; IDs derive from a module-scope UUID; two local Workers use the same Wrangler vars; T3 creates duplicate entries after reload; a restart requires pairing again without an intentional reset.
+
+**Phase to address:** **Proposed Phase 1 — Protocol compatibility and T3-client smoke test**, before pairing. The two-instance acceptance gate belongs here, not as a final screenshot-only task.
+
+---
+
+### Pitfall 5: Implementing pairing as a static bearer token or a non-atomic in-memory map
+
+**What goes wrong:** The Worker accepts an indefinitely reusable URL token, does not scope or expire the grant, allows the same one-time code to be redeemed twice, or loses sessions/revocations unpredictably. T3’s current contract includes pairing credentials, expiry and scope data, a token-exchange flow, session methods, revocation operations, optional DPoP-bound access tokens, and websocket tickets. The official server implementation consumes one-time grants and persists pairing-link state. A token string that merely gets past a local guard is not equivalent to this security and lifecycle contract.
+
+**Why it happens:** A simple token makes the first smoke test easy, while the project’s current service has no durable state. Concurrency and replay behavior are invisible in a single-request happy-path demo.
+
+**How to avoid:** Implement only the bootstrap/session methods actually needed by the supported T3 client, and explicitly document unsupported auth policies. Use cryptographically strong, expiring, single-use credentials; scope each grant minimally; make redemption atomic; validate DPoP proofs and replay protections if claiming DPoP support; support revocation if the descriptor/client flow exposes it. Never place the reusable bearer value in a URL, logs, or returned diagnostics. If state is memory-only, label pairing as a local, restart-volatile demo and test the replay/restart consequences; do not represent it as durable remote auth.
+
+**Warning signs:** Pairing token has no expiry or one-time consume; all sessions share a hard-coded token; credential is accepted on unprotected routes; scope checks are absent; worker restart silently clears grants but the environment still claims old sessions; the same credential authorizes two clients unexpectedly.
+
+**Phase to address:** **Proposed Phase 2 — Pairing, scoped auth, and session lifecycle.** It depends on Phase 1’s stable identity and exact client contract.
+
+---
+
+### Pitfall 6: Assuming Workers globals or a WebSocket make orchestration state durable
+
+**What goes wrong:** A live T3 connection appears to work while one isolate serves it, but reconnect, runtime update, eviction, deployment, or a request routed to another isolate loses threads, pairing state, provider configuration, or job progress. Cloudflare documents that isolates are not necessarily long-lived, global state is not a reliable store, and WebSockets can be disconnected during runtime updates or earlier after crashes/shutdowns. WebSocket support is a transport capability, not a durable session database or process supervisor.
+
+**Why it happens:** Local `wrangler dev` often reuses one isolate and makes a module-level `Map` feel like a server. A successful upgrade response gets mistaken for a supported long-lived environment lifecycle.
+
+**How to avoid:** Make every reconnect restore state from an explicit source; test disconnect/reconnect, isolate replacement, and simultaneous requests. Use durable storage and coordination (for example, an appropriate Cloudflare binding) if the product must preserve sessions, pairing grants, provider settings, project state, or background work. That would change the current no-durable-state constraint and must be an explicit milestone decision. Until then, scope the Worker to stateless/request-scoped operations and state that a live socket is best-effort.
+
+**Warning signs:** Critical state exists only in module globals; reconnect starts a blank environment; accepted sockets outlive their associated data; tests pass only when requests hit one `wrangler dev` instance; runtime restarts have no recovery contract.
+
+**Phase to address:** **Proposed Phase 2 — Pairing, scoped auth, and session lifecycle** for auth/session recovery; **Proposed Phase 4 — Project/filesystem feasibility** for persisted project state. Revisit as a gate before any hosted or multi-user claim.
+
+---
+
+### Pitfall 7: Treating T3 project paths as the current request-local VFS
+
+**What goes wrong:** A T3 project’s `workspaceRoot` or absolute host path is accepted, but the Worker cannot open it; files written through the existing `/agent/shell` request VFS disappear after the request and are not the project filesystem T3 clients expect. T3’s public contracts describe project roots and file operations using workspace/host paths, while Cloudflare’s optional `node:fs` support is a virtual filesystem, not host disk: bundled files are read-only and `/tmp` is memory-only and request-scoped. This project also deliberately sets both `no_nodejs_compat` flags, so it cannot use even that Worker VFS today.
+
+**Why it happens:** The word “filesystem” is used for both the app’s in-memory code map and an environment’s real project workspace. Enabling Node compatibility is mistaken for granting access to the machine’s disk.
+
+**How to avoid:** Do not advertise filesystem or project-workspace capabilities using the current request VFS. Decide explicitly whether v12 is protocol-only (no usable project filesystem), whether a durable virtual project backend is in scope, or whether the project needs a separate runtime with real filesystem access. If using a remote backing store, design path normalization, per-project authorization, consistency, size bounds, and binary-file semantics first. Never pass arbitrary T3 host paths to the Worker as though they identify local disk.
+
+**Warning signs:** `workspaceRoot` is a fake path; `readFile` returns contents only if a previous operation in the same request wrote them; paths leak between users; the descriptor claims repository identity or file support without a backing source; flipping `nodejs_compat` is proposed as the whole fix.
+
+**Phase to address:** **Proposed Phase 4 — Project/filesystem feasibility and backing-store decision.** This is a scope gate: without a filesystem/persistence decision, omit project and filesystem capabilities and keep those features out of the acceptance claim.
+
+---
+
+### Pitfall 8: Confusing T3 provider setup with Cloudflare Worker secret configuration
+
+**What goes wrong:** The T3 app appears to add a provider, but credentials are either not available to the Worker’s LLM provider seam or are copied into an ordinary JSON setting, logs, a pairing URL, or globally shared process configuration. T3’s settings contract allows secret-valued settings and references resolved by a secret provider; Cloudflare Worker secrets are deployment-level bindings configured outside request payloads. These are separate security/configuration systems. The current agent loop uses a mock by default and an opt-in OpenAI-compatible provider through environment configuration; it has no T3-native settings or secret store today.
+
+**Why it happens:** Both systems call values “secrets,” leading developers to assume a Worker binding automatically implements T3’s editable provider settings or that T3’s provider UI automatically injects credentials into a stateless Worker.
+
+**How to avoid:** Define the supported provider flow narrowly: (a) demo provider selection/configuration with the deterministic mock and no key; (b) per-deployment Worker secret for a real provider, configured out of band; or (c) a deliberately designed T3-to-Worker secret-reference boundary backed by secure storage. Do not claim option (c) unless reference resolution, encryption/redaction, tenant isolation, updates, and revocation actually work. Never accept or log raw credentials in normal provider JSON. Construct provider clients from request-scoped/current bindings, not stale module-global copies; Cloudflare warns that bindings may change while isolates are reused.
+
+**Warning signs:** Provider settings are only labels; the UI writes an API key to a regular `vars` field; a T3 secret reference is forwarded unresolved; one Worker-wide key is used for all T3 users without explicit consent; changing a binding leaves an old client alive; successful mock config is reported as a successful real provider call.
+
+**Phase to address:** **Proposed Phase 3 — T3-facing provider configuration and secrets.** Prove the mock path first; real provider execution is a separately gated test requiring valid provider credentials.
+
+---
+
+### Pitfall 9: Overpromising WebSocket, HTTP, or long-running execution compatibility
+
+**What goes wrong:** The implementation assumes a conventional Node server (`listen`, raw sockets, process signals), treats a websocket upgrade as a Node `ws` server, buffers arbitrarily large events, or assumes an agent run can continue after the client disconnects. Workerd uses the Fetch/Response model; Cloudflare provides `WebSocketPair` for accepted server connections, but message size is limited to 32 MiB and connections may be terminated on runtime updates/crashes. The current config excludes Node compatibility, and the QuickJS guest sandbox is synchronous CPU work inside a request, not an independent daemon.
+
+**Why it happens:** T3’s desktop/server implementation runs as a long-lived host process. Translating its transport shape without translating its lifecycle, limits, and backpressure assumptions makes a Worker adapter look complete until real traffic arrives.
+
+**How to avoid:** Implement the protocol with Worker-native `fetch`/`Response` and documented `WebSocketPair` APIs only. Define reconnect behavior, heartbeats, close handling, idempotent retries, event size limits, and bounded buffering. Keep agent runs request-bounded and return an explicit timeout/partial status on interruption; do not promise background continuation without durable job state and a suitable execution mechanism. Keep QuickJS entirely as the existing guest sandbox and preserve the no-host-eval boundary.
+
+**Warning signs:** Node server packages or `node:net`/`child_process` imports are added; websocket state lives in a global without reconnect tests; large project or transcript payloads are buffered unbounded; client disconnect causes silent partial success; a synchronous run outlasts the request/resource budget.
+
+**Phase to address:** **Proposed Phase 1 — Protocol compatibility and T3-client smoke test** for the minimum HTTP/WS transport; **Proposed Phase 5 — Lifecycle and resilience acceptance** for reconnect, failure, and resource-bound tests, if a separate phase is warranted.
+
+---
+
+### Pitfall 10: Calling a locally simulated connection an accepted T3 integration
+
+**What goes wrong:** Two Wrangler ports return different descriptors, or a mock client connects twice, and the milestone is marked accepted even though no actual T3 Code app/runtime discovered or paired with either Worker. The stated v12 acceptance is two actual T3-connected isolate instances plus provider addition. Existing automated tests exercise the Worker under workerd, not the T3 application’s environment discovery, pairing UI, protocol client, provider screen, or credential flow.
+
+**Why it happens:** Local protocol unit tests are repeatable and easy to screenshot. A simulated consumer can be made to agree with the implementer’s own assumptions, so it does not detect T3 client expectations or unsupported authentication.
+
+**How to avoid:** Make a real T3 app/runtime compatibility test an explicit acceptance prerequisite. Record the T3 build/commit, connect two independently configured Worker instances at the same time, verify both are listed with distinct stable environment IDs, complete actual pairing/auth, and exercise the provider-add path from T3. Keep the local fake-client test as a fast contract test, not the acceptance test. If the T3 app/runtime cannot be installed or invoked in the phase environment, mark this criterion blocked/unverified rather than passed.
+
+**Warning signs:** Screenshots show only the Worker dashboard or hand-authored HTML; tests use only `curl`; T3’s actual app never appears in the test plan; the two instances are served by one Worker ID with per-request labels; a successful health check is described as a pairing.
+
+**Phase to address:** **Proposed Phase 1 — Protocol compatibility and T3-client smoke test** as an early feasibility gate, then **Proposed Phase 5 — Two-instance/provider acceptance** for the final evidence.
+
+---
+
+### Pitfall 11: Mistaking a mock provider path for usable provider addition
+
+**What goes wrong:** A user can select “mock” in a test screen, but the supported-provider catalog, settings validation, provider selection, credentials boundary, and agent-loop invocation in T3 do not align. Or, the integration claims real model support when no provider credential is present and only the mock path was executed.
+
+**Why it happens:** A provider selector can be implemented without connecting its configuration to the existing `AgentProvider` seam. Tests with the deterministic mock prove the loop, not the external provider setup or secret handling.
+
+**How to avoid:** Wire one supported provider configuration through the real T3-facing flow into the existing provider interface and run one deterministic no-key test. Label the mock as mock. Add a separate opt-in real-provider smoke test that checks binding presence, performs one bounded request, redacts the key from errors/telemetry, and is skipped—not falsely passed—when no valid credential is supplied.
+
+**Warning signs:** Provider appears in a list but cannot drive `/agent/run`; config is stored but ignored by the provider factory; missing key falls back silently to mock; no negative test asserts that key material is absent from response bodies and logs.
+
+**Phase to address:** **Proposed Phase 3 — T3-facing provider configuration and secrets.**
+
+---
+
+### Pitfall 12: Treating local workerd success as a production resource guarantee
+
+**What goes wrong:** The environment protocol passes locally, but deployed requests hit CPU/memory limits, concurrent socket/state contention, or Worker restarts. Cloudflare documents plan-dependent CPU limits, a 128 MB isolate memory limit, and isolate eviction/replacement; local `wrangler dev` is useful for real workerd behavior but cannot validate Cloudflare account-specific deployment, public reachability, binding configuration, or production resource headroom. The existing TypeScript and QuickJS WASM workloads make this especially relevant.
+
+**Why it happens:** Local tests share one machine and often omit the production account, network, CPU plan, and concurrent load conditions. A slow agent loop may be limited by CPU even when its asynchronous provider fetch is mostly waiting.
+
+**How to avoid:** Keep the v12 gate local and honest if no Cloudflare account is available. Add bounded request sizes, iterations, deadlines, and concurrency; measure actual CPU/wall time and memory around the integration path. Test simultaneous T3 connections locally and provide a separate deployment checklist for CPU limits, secrets, TLS/reachability, and reconnect behavior. Do not claim production reliability from local tests.
+
+**Warning signs:** Unlimited request body parsing; no configured run/iteration budget; synchronous QuickJS and repeated typechecks tested only on tiny fixtures; no resource telemetry; a production deployment claim despite absent account or credentials.
+
+**Phase to address:** **Proposed Phase 5 — Two-instance/provider acceptance and resource-bound verification.** Production deployment remains outside the current project constraints.
+
+## Technical Debt Patterns
+
+| Shortcut | Immediate Benefit | Long-term Cost | When Acceptable |
+|---|---|---|---|
+| Random ID per isolate boot | Easy unique descriptor in one request | T3 sees phantom environments on restart; identity cannot anchor pairings | Never for advertised T3 identity |
+| Copy upstream server’s entire capability map | UI looks feature-rich | Unsupported operations fail and compatibility becomes dishonest | Never |
+| In-memory pairing/session store | No binding or database setup | Replay/revocation/restart semantics are weak; no continuity across isolates | Only a clearly labeled local throwaway demonstration |
+| Treat request VFS as project storage | Reuses existing agent-shell code | Files disappear after request and do not represent T3 workspace paths | Only for a test fixture scoped to that request |
+| Put provider key in normal JSON settings or query string | Fast UI demo | Credential leakage through logs, traces, URLs, and responses | Never |
+| Treat T3 `main` as a stable protocol spec | No need to pin a dependency | Source drift silently changes schemas and capability semantics | Acceptable only for initial research; not for compatibility claims |
+| Make a mock client the only E2E test | Fast, deterministic CI | It cannot verify T3’s actual pairing, identity, or provider UI | Keep as a unit/contract test, never sole acceptance evidence |
+| Enable Node compatibility to get a filesystem | Makes some packages import | Does not provide a host project filesystem; current deployment explicitly opts out | Only after a separate compatibility decision, and not as persistence |
+
+## Integration Gotchas
+
+| Integration | Common Mistake | Correct Approach |
 |---|---|---|
-| Scaffold (wrangler config) | Wrong `compatibility_date` / missing flags change runtime behavior silently; nodejs_compat default flips at 2026-08-04 | Pin an explicit modern date; note it in config comments; `/healthz` echoes it |
-| Scaffold | Bundle-time failure on `typescript`'s Node imports | Custom in-memory host only; never import `ts.sys` paths; dry-run bundle check in CI |
-| VFS + Typechecker | TS 7 native installed by accident; lib `.d.ts` unresolvable | Pin `typescript@~5.9.3`; inline libs; boot-time self-test (Pitfalls 1–2) |
-| VFS + Typechecker | Per-iteration `createProgram` cold cost | Builder program + memoized lib SourceFiles (Pitfall 9); measure via `/typecheck` |
-| Transpile + Sandbox | WASM can't be fetched at runtime in workerd | `import ... from './quickjs.wasm'` + `newVariant({ wasmModule })` (Pitfall 13) |
-| Transpile + Sandbox | Guest hangs/aborts (no interrupt, stack overflow, dispose crash) | Deadline interrupt + max stack + single-use contexts + sync-only guests (Pitfalls 4–5, 7) |
-| Agent loop | Fenced/markdown LLM output breaks parsing | Multi-tier extraction + deliberate messy-mock (Pitfalls 10, 12) |
-| Agent loop | Non-convergence / runaway iterations | maxIterations, stale-diagnostic early exit, windowed prompt (Pitfall 11) |
-| Endpoints + timings | 500s return HTML; timings ~0ms; state 404s after reload | JSON error envelope everywhere; `performance.now()` + `Date.now()` dual timing; `instanceId` in healthz (Pitfalls 15, 18, 19) |
-| Testing/docs | vitest-pool-workers config rabbit hole | curl + `wrangler dev` integration script as the primary E2E (Pitfall 17) |
+| T3 environment discovery | Assume `/healthz` or an MCP endpoint is discovery | Serve and contract-test the descriptor at the well-known T3 environment path using the target client’s schema |
+| Protocol compatibility | Confuse T3 app build version with orchestration protocol | Advertise both separately; use the protocol version/header expected by the pinned client |
+| Capabilities | Copy a native server’s descriptor | Expose only tested, implemented capabilities; omit unsupported optional capabilities |
+| Pairing and auth | Reusable static bearer token, no expiry/scope/replay controls | Implement the target T3 pairing exchange, expiration, scoped session, renewal and revocation semantics or clearly label a local-only subset |
+| WebSockets | Assume Node `ws` or permanent connections | Use Worker-native `WebSocketPair`; support reconnects, size bounds and runtime termination |
+| Project files | Map `workspaceRoot` to `/tmp` or the request VFS | Do not advertise filesystem/project operations without a deliberate, isolated backing store |
+| Provider credentials | Assume T3 secret references equal Cloudflare bindings | Define the handoff explicitly; keep Worker bindings out of ordinary settings/logging and prove redaction |
+| Two instances | Start one Worker twice but give both the same descriptor ID | Provision distinct stable environment IDs and verify concurrently through actual T3 |
+| T3 Connect | Assume any reachable Worker URL is already a T3 Connect environment | Direct/pairing and T3 Connect are distinct access paths; T3 Connect requires its own account/tunnel setup |
 
----
+## Performance Traps
+
+| Trap | Symptoms | Prevention | When It Breaks |
+|---|---|---|---|
+| Running the full typecheck/QuickJS loop as one unbounded request | High CPU, timeouts, client disconnects, opaque Worker limit errors | Bound source/input bytes, iterations, sync execution deadline and output; measure CPU rather than wall time alone | On inputs or concurrency beyond the tested fixture; Cloudflare CPU allowance is plan/config dependent |
+| Buffering full project trees, transcripts, or WS events | Memory spikes or abrupt isolate replacement | Paginate/snapshot, cap each message, stream where contract permits, and avoid pretending project files fit in one request | As payload approaches Worker/isolate budgets; a Worker WebSocket message over 32 MiB is closed |
+| Keeping all sessions and T3 state in isolate globals | Works in one local session; state disappears on another isolate or restart | Durable shared backend or explicitly stateless operations | Any isolate eviction, runtime update, cross-isolate routing, or concurrent multi-instance run |
+| Holding WebSockets as the sole lifecycle mechanism | Stale environment shown as connected; in-progress runs disappear on reconnect | Client reconnect and state restoration; keep durable task state outside the socket | Runtime deployment/update, crash, or loss of the client connection |
+
+## Security Mistakes
+
+| Mistake | Risk | Prevention |
+|---|---|---|
+| Pairing credentials never expire or can be redeemed repeatedly | Unauthorized long-lived access and replay | Use expiring, single-use grants with scope checks and atomic consumption |
+| Trusting environment IDs or caller-supplied scope claims | Cross-environment confusion or privilege escalation | Bind auth state to the server’s configured identity; derive scope only from verified server-side grant/session |
+| Logging pairing token, DPoP proof, or provider secret | Credential compromise via traces, errors, or screenshots | Redact at ingestion and logging boundaries; assert secret absence in tests and captured logs |
+| Accepting unbounded absolute paths as T3 project roots | Path confusion and cross-project data exposure if a backing store is later added | No filesystem capability today; if introduced, canonicalize, enforce root containment, and authorize per project |
+| Sharing one Worker provider key among multiple T3 users without a product decision | Unintended cost attribution and tenant leakage | Make provider ownership explicit; use least privilege and per-tenant isolated secret storage if multi-user operation is intended |
+| Assuming the QuickJS guest sandbox isolates the Environment server | Confused-deputy access: server endpoints can still expose capabilities to an authenticated caller | Keep guest code in QuickJS; separately authorize every server operation and never expose host credentials/functions to guest code |
+
+## UX Pitfalls
+
+| Pitfall | User Impact | Better Approach |
+|---|---|---|
+| Show all native T3 actions despite implementing only agent-run endpoints | User sees controls that fail or mislead | Capability-driven UI; explain unsupported operations plainly |
+| Environment silently changes identity after restart | Duplicate environment entries and repeated setup | Stable configured identity; show instance restart separately from environment identity |
+| Pairing failure shown as generic 500 | User cannot distinguish expired token, unsupported scope, or server error | Return protocol-shaped auth errors with safe, actionable messages and trace IDs |
+| Provider listed as configured although key is missing or unavailable | User starts work expecting a real model but gets an error or silent mock | Show mock versus real provider explicitly; validate configuration before offering it |
+| Disconnected WS looks like a working environment | User believes queued work is running when the request ended | Surface connection health and run state; distinguish best-effort socket from durable job |
+| Project selected but files cannot persist | Agent edits vanish between requests | Do not show project/workspace support until persistence and file semantics exist |
+
+## "Looks Done But Isn't" Checklist
+
+- [ ] **Protocol discovery:** T3 Code’s actual client decodes `/.well-known/t3/environment`; do not count a Worker health check.
+- [ ] **Version compatibility:** The exact supported T3 build/commit, descriptor version, and required protocol header are recorded and tested.
+- [ ] **Capabilities:** Every advertised capability has an exercised handler; unsupported filesystem, terminal, source control, or provider operations are omitted.
+- [ ] **Identity:** Two configured instances have distinct stable environment IDs across repeated requests and restart/reload.
+- [ ] **Pairing:** Actual T3 pairing consumes an expiring grant once, enforces scope, yields a usable session, and handles revocation/restart behavior honestly.
+- [ ] **HTTP and live transport:** Authenticated HTTP calls and the target T3 websocket flow work; reconnect after socket loss is tested.
+- [ ] **Provider addition:** T3-facing provider selection reaches the existing provider seam; mock and real-key cases are reported separately.
+- [ ] **Secret boundary:** API keys and pairing credentials do not appear in responses, logs, traces, URLs, or screenshots.
+- [ ] **Project filesystem:** No project/file capability is claimed while project data exists only in a request-local VFS.
+- [ ] **Sandbox boundary:** Guest execution remains QuickJS WASM; no host eval, host process execution, or accidental filesystem bridge is added.
+- [ ] **Actual acceptance:** Two actual T3-connected Worker instances and the provider-add path are demonstrated from the T3 app/runtime, not only a mock client.
+- [ ] **External prerequisites:** If T3 app/runtime, T3 auth/pairing credentials, or real provider credentials are absent, the affected acceptance item is explicitly marked blocked or unverified.
+
+## Requirements That Need External Runtime or Credentials
+
+These are not verifiable from the existing repository’s Worker-only tests:
+
+1. **Actual T3 connection and two-environment UI evidence:** Requires a runnable T3 Code app/runtime build that can add/pair remote environments. Without it, a protocol fixture or locally authored client is only a contract approximation.
+2. **Real pairing/auth behavior:** Requires the target T3 client to issue/use its pairing and session flow. T3 Connect specifically also requires its account/tunnel infrastructure and credentials; it is not equivalent to making a local Worker URL reachable.
+3. **Real LLM provider execution:** Requires a valid provider API credential configured through the intended secure path. The default mock can verify selection and the agent loop, not external provider authentication or a billable completion.
+4. **Durable identities, pairing, provider settings, and projects:** Cannot be delivered across isolate replacement under the current no-durable-state constraint. A configured ID can distinguish two local instances for a demo, but it does not provide persistent pairing/session or project storage.
+5. **Real host project filesystem:** Cannot be supplied by the existing Worker configuration. The Worker has no host filesystem and explicitly disables Node compatibility; even Cloudflare’s optional Node filesystem is a memory VFS with request-scoped temporary files, not host disk.
+6. **Production/T3 Connect reachability:** Requires deployment/account configuration and actual external reachability. Local `wrangler dev` proves workerd behavior, not a production Cloudflare deployment or T3 Connect tunnel.
+
+If these dependencies are unavailable, preserve the acceptance distinction: **protocol-shaped local smoke test = partial verification; two instances paired in actual T3 with provider addition = not verified.**
+
+## Recovery Strategies
+
+| Pitfall | Recovery Cost | Recovery Steps |
+|---|---|---|
+| Protocol version or schema drift | MEDIUM | Pin the T3 release/commit; diff its contract files; update descriptor/routes/fixtures together; rerun the actual client smoke test |
+| Duplicate/changing environment IDs | MEDIUM | Stop presenting the stale IDs; provision distinct stable config IDs; remove duplicate entries in T3; re-pair only after verifying identity |
+| Over-advertised capability | LOW–MEDIUM | Remove the capability from descriptor immediately; hide the corresponding T3 action; add a capability-to-handler contract test |
+| Pairing/session replay or data loss | HIGH | Revoke affected credentials if possible; disable pairing until atomic expiry/scope/session handling is implemented; invalidate any ephemeral-only acceptance claim |
+| Project files vanish or cross request boundaries | HIGH | Disable project/filesystem capability; preserve only explicitly request-scoped shell behavior; decide on a persistent isolated backing store before re-enabling |
+| Provider key leaked or incorrectly stored | HIGH | Rotate the exposed key; remove it from logs/traces/screenshots and history; move to a secret binding or designed secret reference; add redaction tests |
+| WebSocket disconnect interrupts work | MEDIUM | Return explicit interrupted status; make clients reconnect and re-read state; avoid automatic duplicate execution without idempotency |
+| Mock-only provider accepted as real | LOW–MEDIUM | Correct the verification record; add a real credential-backed smoke run when available; keep missing credentials as “not run,” not success |
+| Fake T3 client mistaken for acceptance | MEDIUM | Re-run with pinned actual T3 app/runtime; record build and screenshots; mark prior result as contract test only |
+
+## Pitfall-to-Phase Mapping
+
+The roadmap currently has zero defined phases, so these names are proposed owners for planning:
+
+| Pitfall | Prevention Phase | Verification |
+|---|---|---|
+| Generic endpoint mistaken for T3 Environment (1) | Phase 1 — Protocol compatibility and T3-client smoke test | Actual T3 client discovers, decodes, authenticates to, and calls the Worker |
+| Protocol/release drift (2) | Phase 1 — Protocol compatibility and T3-client smoke test | Pinned T3 build/commit, descriptor/header schema tests, explicit mismatch response |
+| False capability claims (3) | Phase 1 — Protocol compatibility and T3-client smoke test; Phase 3/4 for their domains | Each advertised capability maps to a passing real handler test |
+| Unstable or shared environment identity (4) | Phase 1 — Protocol compatibility and T3-client smoke test | Two instances remain distinct through concurrent requests and reload |
+| Insecure or volatile pairing state (5) | Phase 2 — Pairing, scoped auth, and session lifecycle | Expiry, scope, replay, DPoP (if claimed), revocation, restart and reconnect tests |
+| Worker globals/socket treated as durable (6) | Phase 2 — Pairing, scoped auth, and session lifecycle; Phase 4 for projects | Reconnect/isolate-replacement tests; explicit durable-storage decision |
+| Request VFS mistaken for T3 project disk (7) | Phase 4 — Project/filesystem feasibility and backing-store decision | No unsupported filesystem flags; if storage added, cross-request/project isolation and persistence tests |
+| Provider configuration/secret mismatch (8) | Phase 3 — T3-facing provider configuration and secrets | T3-selected mock reaches provider seam; real credential path is redacted and tested only when key exists |
+| HTTP/WS/resource assumptions (9, 12) | Phase 1 for transport; Phase 5 — Two-instance/provider acceptance and resilience | Worker-native transport, reconnect/size/budget tests under concurrent workerd requests |
+| Simulated test accepted as actual integration (10) | Phase 1 early gate and Phase 5 final acceptance | Evidence from pinned actual T3 app/runtime shows two connected IDs and provider addition |
+| Mock provider mistaken for real provider (11) | Phase 3 — T3-facing provider configuration and secrets | Separate no-key mock test and credential-gated real-provider test |
 
 ## Sources
 
-| Source | What it grounds | Confidence |
-|---|---|---|
-| Cloudflare Workers Limits docs (developers.cloudflare.com/workers/platform/limits, fetched 2026-10-10) | 128MB/isolate incl. WASM; 64MiB bundle; 1s startup; 10ms free / 30s paid CPU; eviction-on-OOM semantics; 30s runtime-update grace; 6 connections; 256KB logs; 100MB free body limit | High (official, current) |
-| Wrangler configuration docs → Limits (…/workers/wrangler/configuration, fetched 2026-10-10) | "Limits are only enforced when deployed … not in local development" — `wrangler dev` does not enforce CPU/memory | High (official quote) |
-| Cloudflare Local Development docs (…/workers/local-development) | `wrangler dev` = real workerd via Miniflare; local bindings simulated; `TZ=UTC` | High (official) |
-| Cloudflare Node.js compatibility docs (…/workers/runtime-apis/nodejs) | nodejs_compat default ≥ 2026-08-04; `node:vm` = non-functional stub; unenv `[unenv] … not implemented` polyfills; fs/os partial support | High (official) |
-| Cloudflare compatibility flags (…/workers/configuration/compatibility-flags) | `allow_eval_during_startup` — request-time `eval`/`new Function` blocked by default | High (official) |
-| quickjs-emscripten README (main, fetched 2026-10-10) | interrupt handler/`shouldInterruptAfterDeadline`; `setMaxStackSize`; `setMemoryLimit`; asyncify 2× size + single-suspension + reentrancy crash; `executePendingJobs` deadlock note; console shim example; Workers variant/wasmModule loading; DEBUG_SYNC leak detection; dispose-throw on leaked handles | High (official repo) |
-| quickjs-emscripten `examples/cloudflare-workers/src/index.mts` | Exact Workers loading pattern: `import wasm from './x.wasm'` + `newVariant`; "loading wasm bytes from URL is forbidden in CF workers"; lazy `QuickJS ??=` init | High (official example) |
-| justjake/quickjs-emscripten issue #60 | Dispose abort (`list_empty(&rt->gc_obj_list)`) after guest stack overflow | High (with repro) |
-| justjake/quickjs-emscripten issue #269 | Dispose abort after ~100k+ object allocations inside promise jobs; affects both engines; open at 0.32.0 | High (with repro, open) |
-| justjake/quickjs-emscripten issue #271 | `setMemoryLimit` bounds single allocations, not totals (strings/typed arrays accumulate past limit); **reproduced on workerd** via @cloudflare/vitest-pool-workers | High (with repro on our target runtime, open) |
-| justjake/quickjs-emscripten issue #219 | Interrupt handler never runs during long built-in ops (`new Array(1e9) + ''`) | High (with repro, open) |
-| justjake/quickjs-emscripten issue #211 | Interruption unreliable for long async work inside promises | Medium (title/repro scope, not fully re-verified) |
-| justjake/quickjs-emscripten issue #112 | Asyncify stack-size limits (ASYNCIFY_STACK_SIZE) | Medium |
-| TypeScript wiki "Using the Compiler API" (raw wiki, fetched 2026-10-10) | Custom CompilerHost shape (`getSourceFile`/`fileExists`/`readFile` undefined semantics); `getDefaultLibFileName`; BuilderProgram strategies (`createSemanticDiagnosticsBuilderProgram` + `oldProgram`); `transpileModule` = no type-check; diagnostic flattening; TS7 banner ("describes TS ≤ 6.0") | High (official wiki) |
-| microsoft/TypeScript issue #35318 | `getDefaultLibFileName` returns a bare filename, not a path — host must map it | High (maintainer-acknowledged) |
-| Cloudflare Vitest integration "Known issues" (…/workers/testing/vitest-integration/known-issues) | Dynamic `import()` in default-export handlers unsupported; deps.optimizer for module resolution; Istanbul-only coverage; global setup runs in Node | High (official) |
-| First-hand measurement in this sandbox (2026-10-10, node v24.19.0, npm 11) | `typescript` dist-tags: latest = 7.0.2 (native `@typescript/typescript-linux-arm64`, 26MB, no lib .d.ts); `typescript@5.9.3`: typescript.js = 8.7MB, all lib .d.ts = 3.3MB, lib.es5+lib.dom+lib.es2015 = 2.1MB; quickjs wasm: release-sync 492KB, release-asyncify 1.0MB, debug-sync 1.2MB | High (directly measured) |
-| workerd frozen-time behavior (Date advancing on I/O) | Timing fidelity warning (Pitfall 19) | Medium (prior knowledge; not re-verified against current runtime docs — verify locally) |
+First-party sources below were fetched/read on 2026-11-09. T3 GitHub `main` is mutable; confirm every contract against the exact T3 build chosen for implementation. The classifier assigned LOW to webfetch findings, so source links identify what was inspected but do not substitute for the missing actual-app interoperability test.
+
+### T3 Code official repository and documentation
+
+- [Environment protocol, version, descriptor, capability schema](https://github.com/pingdotgg/t3code/blob/main/packages/contracts/src/environment.ts) — protocol version 2 and descriptor/capability shapes; **LOW classifier confidence; upstream-main snapshot**.
+- [Environment HTTP API contracts](https://github.com/pingdotgg/t3code/blob/main/packages/contracts/src/environmentHttp.ts) — well-known descriptor, auth/session/pairing, websocket ticket, orchestration snapshots, and project routes; **LOW classifier confidence; upstream-main snapshot**.
+- [Auth and pairing schemas](https://github.com/pingdotgg/t3code/blob/main/packages/contracts/src/auth.ts) — scopes, bootstrap/session methods, access tokens, pairing and revocation shapes; **LOW classifier confidence; upstream-main snapshot**.
+- [Environment identity and descriptor construction](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/environment/ServerEnvironment.ts) — stable ID is loaded/persisted; capability descriptor construction; **LOW classifier confidence; upstream-main snapshot**.
+- [Pairing grant store](https://github.com/pingdotgg/t3code/blob/main/apps/server/src/auth/PairingGrantStore.ts) — grant expiry/consumption and persistence integration; **LOW classifier confidence; upstream-main snapshot**.
+- [Remote client auth behavior](https://github.com/pingdotgg/t3code/blob/main/packages/client-runtime/src/state/environmentHttpAuth.ts) — bearer/DPoP request headers and access-token renewal behavior; **LOW classifier confidence; upstream-main snapshot**.
+- [T3 project contracts](https://github.com/pingdotgg/t3code/blob/main/packages/contracts/src/project.ts) and [filesystem contracts](https://github.com/pingdotgg/t3code/blob/main/packages/contracts/src/filesystem.ts) — workspace paths and file/list/search schemas; **LOW classifier confidence; upstream-main snapshot**.
+- [T3 secret-valued settings contract](https://github.com/pingdotgg/t3code/blob/main/packages/contracts/src/settingsSecretValue.ts) and [secret reference schema](https://github.com/pingdotgg/t3code/blob/main/packages/contracts/src/secretReference.ts) — secret literals/references and resolution expectations; **LOW classifier confidence; upstream-main snapshot**.
+- [T3 remote access guide](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md) — pairing, direct routes, T3 Connect, and hosted-app requirements; **LOW classifier confidence; documentation snapshot**.
+- [T3 Connect troubleshooting](https://github.com/pingdotgg/t3code/blob/main/docs/user/t3-connect-troubleshooting.md) — account/tunnel/network prerequisites and credential errors; **LOW classifier confidence; documentation snapshot**.
+
+### Cloudflare official documentation
+
+- [Workers WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/) — `WebSocketPair`, accepted server sockets, message limit and connection lifetime/reconnect guidance; official source, classifier LOW.
+- [Workers Node.js compatibility](https://developers.cloudflare.com/workers/runtime-apis/nodejs/) — compatibility flags and partial/stub Node APIs; official source, classifier LOW.
+- [Workers `node:fs` virtual filesystem](https://developers.cloudflare.com/workers/runtime-apis/nodejs/fs/) — memory-backed `/bundle` and request-scoped `/tmp`, not host disk; official source, classifier LOW.
+- [How Workers works](https://developers.cloudflare.com/workers/reference/how-workers-works/) — isolate eviction, distributed request routing, and guidance against relying on mutable globals; official source, classifier LOW.
+- [Workers limits](https://developers.cloudflare.com/workers/platform/limits/) — per-plan CPU and memory constraints, request duration and runtime updates; official source, classifier LOW.
+- [Workers secrets](https://developers.cloudflare.com/workers/configuration/secrets/) — deployment-bound secret values and local/deployed configuration; official source, classifier LOW.
+- [Worker bindings](https://developers.cloudflare.com/workers/runtime-apis/bindings/) — bindings as explicit capabilities and warning about stale module-global clients after binding changes; official source, classifier LOW.
+
+---
+*Pitfalls research for: iso-agents milestone v12 — T3 Environment integration*  
+*Researched: 2026-11-09*

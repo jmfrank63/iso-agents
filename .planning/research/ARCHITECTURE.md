@@ -1,188 +1,348 @@
-# Architecture Patterns
+# Architecture Research
 
-**Domain:** in-isolate coding agent runtime | **Researched:** 2026-10-10
+**Domain:** Native T3 Code Environment adapter for a request-scoped Cloudflare Worker
+**Researched:** 2026-11-09
+**Confidence:** MEDIUM
 
----
+This recommendation uses the official `pingdotgg/t3code` source at commit
+[`c6ca605`](https://github.com/pingdotgg/t3code/tree/c6ca6056309904f89b90b6055d797973be0a0939),
+plus the current iso-agents source and Cloudflare's public WebSocket documentation. The
+T3 contract is evolving; the exact client handshake and minimum RPC set must be verified
+against the T3 Code version used for the demo. No proposed endpoint or integration has
+been exercised against T3 in this research.
 
-## Recommended Architecture
+## Standard Architecture
 
-Single Cloudflare Worker (workerd isolate via `wrangler dev`), one request-scoped agent loop, all state in isolate memory. The system decomposes into a thin HTTP layer, an orchestrator that owns the loop, and a set of pluggable seams (LLMProvider, Typechecker, SandboxRuntime) so each can be swapped (mock → real, `typescript` → tsc-rs) without touching the loop.
+### System Overview
 
-```
-                          POST /agent/run
-                                │
+Keep the Worker's agent loop as the execution engine. Put the native Environment protocol
+at a separate host-side adapter boundary:
+
+```text
+┌──────────────────── T3 Code client ────────────────────────┐
+│  Add/connect Environment · provider settings · RPC client   │
+└───────────────┬───────────────────────────────┬─────────────┘
+                │ HTTP discovery/auth           │ WebSocket RPC
+                └───────────────┬───────────────┘
                                 ▼
-                    ┌──────────────────────┐
-                    │   HTTP Router        │  (thin: parse, validate, respond)
-                    │  /agent/run /healthz │
-                    │  /agent/run/:id      │
-                    │  /typecheck          │
-                    └─────────┬────────────┘
-                              │ task + spec
-                              ▼
-┌─────────────────────────────────────────────────────────────────────┐
-│                      Agent Orchestrator (the loop)                  │
-│                                                                     │
-│   ┌─────────┐    ┌──────────┐    ┌──────────┐    ┌───────────┐      │
-│   │ 1.LLM   │───▶│ 2.VFS    │───▶│ 3.Type-  │───▶│ 4.Trans-  │      │
-│   │ call    │    │ write    │    │ check    │    │ pile      │      │
-│   └─────────┘    └──────────┘    └────┬─────┘    └─────┬─────┘      │
-│        ▲                 │            │ errors         │ js         │
-│        │                 │            ▼                ▼            │
-│        │                 │       [gate: if errors,   ┌───────────┐  │
-│        │                 │        skip 4-5, go to 7] │ 5.Sandbox │  │
-│        │                 │                           │ (QuickJS) │  │
-│        │                 │                           └─────┬─────┘  │
-│        │                 │                                 ▼        │
-│        │                 │                           ┌───────────┐  │
-│        │                 │                           │ 6.Assert  │  │
-│        │                 │                           │  runner   │  │
-│        │                 │                           └─────┬─────┘  │
-│        │                 ▼                                 ▼        │
-│        │        ┌─────────────────────────────────────────────┐    │
-│        └────────│ 7.Feedback builder (diagnostics + test      │    │
-│   feedback      │  results → next prompt) or DONE             │    │
-│                 └─────────────────────────────────────────────┘    │
-│                              │                                     │
-│          every step writes:  ▼                                     │
-│   ┌──────────────────────────────────┐   ┌───────────────────────┐  │
-│   │ RunStore (in-memory Map<id,Run>) │   │ TimingCollector       │  │
-│   │ transcript, per-iteration record │   │ (t0/t1 per step)      │  │
-│   └──────────────────────────────────┘   └───────────────────────┘  │
-└─────────────────────────────────────────────────────────────────────┘
-
-Injected seams (constructor/config):
-  LLMProvider  ──▶ MockProvider (default) │ OpenAICompatProvider (env keys)
-  Typechecker  ──▶ TsCompilerTypechecker  │ (future: TscRsTypechecker)
-  Sandbox      ──▶ QuickJSRuntime (WASM)  │ host eval never used
+┌──────────── host-side T3 Environment sidecar ───────────────┐
+│ descriptor + stable ID · scoped auth · /ws RPC adapter      │
+│ provider config/secrets · optional persistent workspace     │
+└──────────────────────────────┬─────────────────────────────┘
+                               │ authenticated loopback HTTP
+                               ▼
+┌──────────── Cloudflare workerd Worker (unchanged boundary) ──┐
+│ /agent/run · /agent/shell · /typecheck                      │
+│ per-request VFS · Typechecker · QuickJS-WASM · LlmProvider   │
+└──────────────────────────────────────────────────────────────┘
 ```
 
-### Component boundaries
+The sidecar is a **host process, not code running inside the Worker**. It owns protocol
+compatibility, persistent Environment identity, sessions, provider configuration, and
+any data that must outlive one HTTP request. The Worker remains no-Node workerd code and
+owns only the bounded generate/check/execute work it already performs. This boundary
+avoids broad changes to `src/index.ts` and prevents the T3 protocol from weakening the
+existing guest-execution constraints.
 
-| Component | Responsibility | Communicates With |
+### Native discovery, descriptor, and transport contract
+
+T3 connects to an Environment's HTTP base URL, then derives a WebSocket base URL from the
+same origin. The current official source defines these relevant operations:
+
+| Purpose | Contract and implication |
+|---|---|
+| Discover identity | Public `GET /.well-known/t3/environment`; the client deliberately sends no credential for this probe. Return the `ExecutionEnvironmentDescriptor`: stable `environmentId`, non-empty `label`, `platform`, `serverVersion`, optional `orchestrationProtocolVersion`, and explicit `capabilities`. See [`descriptor.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/client-runtime/src/environment/descriptor.ts) and [`environment.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/contracts/src/environment.ts). |
+| Discover/authenticate session | `GET /api/auth/session` returns `AuthSessionState`, including the server's `ServerAuthDescriptor` (`policy`, bootstrap/session methods, cookie name) and the caller's auth/scopes. These are separate from the public Environment descriptor. |
+| Establish a session | The contract includes `POST /oauth/token` with a form-encoded token-exchange grant: a one-time Environment bootstrap credential is exchanged for a scoped bearer or DPoP access token. Browser-cookie sessions are another supported mode. Auth models/scopes are in [`auth.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/contracts/src/auth.ts); the trust-boundary discussion is in [`environment-auth.md`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/docs/internals/environment-auth.md). |
+| Authenticate HTTP | Bearer requests use `Authorization: Bearer …`; DPoP requests use a proof-bound authorization token plus a `dpop` proof header. Enforce scopes on the server, not just in the UI. Do not treat T3 Connect/relay credentials as Environment login credentials. |
+| Authenticate WebSocket | Mint a short-lived, route-specific ticket over authenticated HTTP at `POST /api/auth/websocket-ticket/rpc`. Upgrade `GET /ws` with `orchestrationProtocol=2` and `wsTicket=…`; browser sessions may use their cookie. DPoP-bound tickets require a fresh proof on the upgrade (`dpop` query parameter/header), because a WebSocket client cannot set ordinary request headers. Do not put long-lived bearer tokens in a socket URL. The contract is in [`environmentHttp.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/contracts/src/environmentHttp.ts), and server enforcement is in [`ws.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/apps/server/src/ws.ts). |
+| Exchange RPC | `/ws` is not a JSON REST endpoint: T3 uses the `WsRpcGroup` Effect RPC protocol with JSON serialization. The official client creates its socket from the derived base URL and immediately starts the server-config subscription and probe. See [`rpc/session.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/client-runtime/src/rpc/session.ts) and [`rpc/protocol.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/client-runtime/src/rpc/protocol.ts). An incompatible orchestration protocol is rejected by the server with HTTP 426. |
+
+These are official source contracts, not endpoints verified against this project. The
+iso-agents router currently exposes `/agent/run`, `/agent/shell`, and `/typecheck`, not
+the T3 descriptor/auth/RPC routes. Its success/error envelope and per-request shell
+session are not interchangeable with T3's Environment API.
+
+### Component Responsibilities
+
+| Component | Responsibility | Typical implementation |
 |---|---|---|
-| **HTTP Router** | Map routes (`POST /agent/run`, `GET /healthz`, `GET /agent/run/:id`, `POST /typecheck`) to handlers; JSON parse/validate; shape responses; no business logic | Orchestrator, RunStore (for `:id` lookup), Typechecker (direct for `/typecheck`) |
-| **Agent Orchestrator** | Own the iteration state machine: prompt build → LLM → VFS → typecheck → transpile → sandbox → assertions → feedback; enforce `maxIterations`; mark run status (`running/green/failed`); write each step to the transcript | LLMProvider, VFS, Typechecker, Transpiler, SandboxRuntime, AssertionRunner, FeedbackBuilder, RunStore, TimingCollector |
-| **LLMProvider** (seam) | `complete(messages): Promise<LLMResult>` — returns structured `{ explanation, files[] }`. MockProvider: deterministic scripted sequence per task (iteration 1 emits known-buggy code, later emits fix) so the loop demos with zero keys; OpenAICompatProvider: `fetch()` to any OpenAI-style endpoint, activated via env vars | Orchestrator only |
-| **VFS** | In-memory `Map<string, string>` of `path → source`; single source of truth for generated code; reset/merge per iteration; exposes snapshots for transcript | Orchestrator, Typechecker, Transpiler |
-| **Typechecker** (seam) | `check(files): Diagnostic[]` (file, line, col, code, message, severity). Impl: `typescript` npm package with in-memory compiler host + preloaded lib `.d.ts`. Future tsc-rs impl swaps in behind the same interface | VFS, Orchestrator |
-| **Transpiler** | TS→JS emit (`ts.transpileModule` or reuse the program's emit output); isolated from typechecking so diagnostics and emit can be timed/changed independently | VFS, SandboxRuntime |
-| **SandboxRuntime** (seam) | Execute JS safely: fresh QuickJS context per iteration, inject `console` capture + test harness globals, enforce memory/stack/CPU limits, pump promises, return `{ logs, result, error }` | Transpiler (receives JS), AssertionRunner (shares context/globals) |
-| **AssertionRunner** | Runs the spec's assertions against the sandbox result: inject a harness module into QuickJS that wraps exported functions, records pass/fail per assertion, host reads results back via `vm.dump` | SandboxRuntime, Orchestrator |
-| **RunStore** | In-memory `Map<runId, RunRecord>`; append-only transcript of iterations (prompt, response, files, diagnostics, test results, timings); serves `GET /agent/run/:id`; tolerate eviction (returns 404 after isolate recycle) | HTTP Router, Orchestrator |
-| **TimingCollector** | Wrap every step with `start/end` ms (`llm.ms`, `typecheck.ms`, `transpile.ms`, `sandbox.ms`, `assert.ms`); per-iteration + cumulative totals; carried inside RunRecord | All components (called by Orchestrator around each step) |
+| T3 Environment sidecar | Serve the descriptor/auth HTTP surface and the versioned RPC WebSocket; validate input and scopes; translate supported T3 operations to Worker calls. | Small Node host process with an HTTP server and a maintained WebSocket server/upgrade library; use published T3 contracts as references, not copied server code. |
+| Sidecar state store | Persist a stable Environment ID, instance label, auth/session state, selected providers, and (only if needed) workspace snapshots. | Separate directory/database per Environment; host-side filesystem/SQLite is permissible here, never imported into Worker source. |
+| Worker bridge client | Call the matching local Worker and apply internal authentication/timeouts; map Worker response data back to T3 RPC results. | Fetch-based HTTP client. |
+| Worker runtime | Keep type-checking, transpilation, and guest execution in workerd; construct the selected provider for the run. | Existing `src/agent`, `src/typecheck`, `src/sandbox`, `/agent/run`, and `/agent/shell` seams. |
+| Provider integration | Convert a T3-facing provider selection/configuration into one supported Worker `LlmProvider` configuration without exposing credentials to the browser or transcript. | Sidecar provider registry plus an explicit Worker per-request provider-selection seam. |
 
-Dependency rule: nothing talks to `typescript` or `quickjs-emscripten` directly except the Typechecker and SandboxRuntime impls; everything else depends on the interfaces.
+### Integration Options
 
----
+| Option | Benefits | Costs / risks | Assessment |
+|---|---|---|---|
+| Implement T3 HTTP/auth/RPC directly in `src/` | One runtime; Workers has a WebSocket server API, so no Node compatibility is inherently required for the transport. | Must implement and test the versioned RPC surface, auth/session state, stable identity, provider configuration, and any cross-request state within workerd's model. Current Worker has none of the T3 routes or persistence. | Technically plausible, but not the safest first integration. Revisit only after a live workerd WebSocket spike and a clear minimal contract set. |
+| **Host-side protocol sidecar + existing Worker (recommended)** | Keeps Node/persistence/auth out of workerd, isolates T3 protocol churn, and delegates actual agent execution to existing Worker routes. Supports independent IDs/state for two local instances. | Two processes per Environment and a custom, contract-tested RPC adapter; provider UI still needs a T3-side driver/extension. | Best fit for v12's local demo and the existing runtime boundary. |
+| Run/port the full upstream native server | Broad out-of-box T3 behavior. | Official server owns host-oriented environment, database, provider, and filesystem services; it is not a Worker library and would replace rather than adapt the current prototype. | Avoid for this milestone. Use public schemas/protocol references only; do not copy upstream implementation. |
+
+## Recommended Project Structure
+
+```text
+src/                         # workerd-only runtime; no Node modules
+├── agent/                   # loop and LlmProvider implementations
+├── shell/                   # stateless, request-scoped VFS operations
+└── index.ts                 # existing Worker HTTP routes
+sidecar/
+└── src/
+    ├── environment/         # descriptor, auth, HTTP routes, RPC/WebSocket adapter
+    ├── bridge/              # authenticated Worker HTTP client and response mapping
+    ├── providers/           # T3 provider config -> supported LlmProvider config
+    └── storage/             # durable IDs, auth/provider config, optional workspace snapshots
+scripts/
+└── test-t3-environment-live.mjs  # contract test against local T3 client + two instances
+```
+
+### Structure Rationale
+
+- **`src/` stays workerd-only:** `wrangler.jsonc` explicitly disables both Node compatibility
+  flags. Do not enable them to make a host-side adapter fit in the Worker.
+- **`sidecar/` is a real process boundary:** it can use host persistence and a WebSocket
+  implementation without pulling those APIs or dependencies into the Worker bundle.
+- **`bridge/` is narrow:** only map operations confirmed by the current T3 contracts; do not
+  expose the Worker HTTP API as if it were the native Environment protocol.
+- **`storage/` is per instance:** the two demos must not share identity, provider secrets,
+  auth sessions, or workspace state.
+
+## Architectural Patterns
+
+### Pattern 1: Sidecar as a protocol adapter, Worker as the execution engine
+
+**What:** T3 speaks its Environment HTTP/auth and WebSocket RPC contract to the sidecar;
+the sidecar makes authenticated HTTP calls to `/agent/run` or `/agent/shell`. The Worker
+does not know about T3's RPC wire format.
+
+**When to use:** The product needs to be discoverable as a native Environment while
+retaining the existing workerd runtime and its `no_nodejs_compat` guardrail.
+
+**Trade-offs:** Preserves the runtime boundary and enables host-side persistence, but adds
+a second process and requires an explicit translation layer plus contract tests. WebSocket
+transport itself is not a reason to require Node: Cloudflare's [WebSocket documentation](https://developers.cloudflare.com/workers/runtime-apis/websockets/)
+describes `WebSocketPair` and a `101` response in Workers. That transport feasibility is
+not yet validated in this project's local workerd harness. Prefer the sidecar for identity,
+auth, and state separation; treat an in-Worker adapter as a later alternative if tests show
+the sidecar is unnecessary.
+
+### Pattern 2: Stable Environment identity outside the isolate
+
+**What:** Give each sidecar its own persisted Environment ID and label. The descriptor
+reports that ID on every probe. Do not use the Worker `/healthz` `instanceId` as the
+Environment ID: it is generated per isolate boot and is diagnostic, not a durable
+cross-restart identity. T3's native host persists its ID in its state directory; see
+[`ServerEnvironment.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/apps/server/src/environment/ServerEnvironment.ts).
+
+**When to use:** Always; T3 uses Environment identity to distinguish and validate saved
+connections.
+
+**Trade-offs:** Sidecar persistence adds setup, but makes restarts stable and two concurrent
+instances distinguishable. Use descriptor platform values that are truthful for the
+execution backend; if Worker OS/architecture is not known, report the contract's
+`unknown`/`other` values rather than the sidecar host's platform.
+
+### Pattern 3: Capability-gated vertical slice
+
+**What:** Return only capability flags that the adapter actually implements. Start with
+discovery, auth, initial RPC config/probe, and one narrowly scoped agent action. Add project,
+filesystem, terminal, or other capabilities only after implementing their contracts.
+
+**When to use:** The Worker intentionally supports a small code-generation/typecheck/run
+loop rather than a full host environment.
+
+**Trade-offs:** T3 UI features remain unavailable until supported, but false capability
+claims are avoided. T3's RPC group is much broader than this Worker; implementing or
+advertising the entire upstream server surface is neither an MVP nor a safe assumption.
+
+### Pattern 4: Provider configuration is an explicit adapter
+
+**What:** Store provider instances in the sidecar, map each supported instance to a
+per-request Worker `LlmProvider` configuration, and return redacted settings. The current
+Worker supports a deterministic mock and an OpenAI-compatible provider selected from
+environment bindings; it does not yet accept user-managed provider instances in
+`/agent/run`.
+
+T3's `ProviderInstanceConfig` has a driver, display name, config, and environment values;
+provider mutations can travel through `server.updateSettings`. Provider mutations require
+`providers:manage` (and settings edits require the relevant settings scope). However,
+T3's stock add-provider dialog enumerates the client-side `providerClients.definitions`.
+An arbitrary driver string in server config does **not** make a new provider selectable
+in that UI. See [`providerInstance.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/contracts/src/providerInstance.ts),
+[`rpc.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/contracts/src/rpc.ts),
+[`RpcAuthorization.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/apps/server/src/auth/RpcAuthorization.ts),
+and [`AddProviderInstanceDialog.tsx`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/apps/web/src/components/settings/AddProviderInstanceDialog.tsx).
+
+**Recommendation:** For the requested T3-facing “add provider” path, add a small
+first-party T3 client driver/extension for this Worker (initially mock plus
+OpenAI-compatible endpoint/model/key fields), and implement its matching sidecar mutation
+and Worker adapter. Store secrets as references/redacted values in sidecar state; resolve
+them only for a run. Send any resolved config only over an authenticated local sidecar-to-
+Worker request, keep it out of run transcripts/logs, and construct the provider per request.
+Adding another provider later means adding and testing a real `LlmProvider` adapter; do not
+silently treat every T3 provider driver as OpenAI-compatible.
 
 ## Data Flow
 
-**Narrative.** A run starts with `POST /agent/run { task, spec, maxIterations? }`. The orchestrator creates a `RunRecord` (id, status=running, empty transcript), then enters the loop. Each iteration: (1) build messages (system prompt with the JSON contract + task/spec + accumulated feedback), (2) call LLMProvider, (3) parse the JSON response, write `files` into the VFS, (4) type-check — if diagnostics exist, skip execution and feed them back (type errors are cheap to fix and running would waste CPU), (5) if clean, transpile TS→JS and execute in QuickJS with the spec's assertion harness injected, (6) collect diagnostics/assertion results/logs/timings into the iteration record, (7) if all green → status=green, return; else build a feedback block and loop, until `maxIterations` → status=failed. The response body and `GET /agent/run/:id` return the same transcript.
+### Connection and request flow
 
-**One-iteration walkthrough (iteration *n*):**
-
-```
-1. Prompt (messages):
-   system: "You are a code agent. Respond ONLY with JSON: {explanation, files:[{path,contents}]}"
-   user:   task + spec assertions
-   user:   FEEDBACK (iterations 2+): type diagnostics + failed assertions from iteration n-1
-
-2. LLMProvider.complete() ──▶ e.g. 412ms ──▶ parsed:
-   { "explanation": "slugify lowercases, trims, replaces runs of non-alnum with '-'",
-     "files": [ { "path": "/src/slugify.ts", "contents": "export function slugify(s: string): string { ... }" } ] }
-
-3. VFS.set("/src/slugify.ts", ...)           (~0ms)
-
-4. Typechecker.check(files)                  (timed; the headline number)
-   clean  → continue to 5
-   errors → feedback = ["src/slugify.ts(3,10): error TS2345: Argument of type 'number'
-             is not assignable to parameter of type 'string'."] → go to 7
-
-5. Transpiler: TS ──▶ JS                     (timed)
-
-6. Sandbox: fresh QuickJS context; inject console-capture + harness; eval module + harness;
-   pump pending jobs; read back:
-   { logs: ["3 tests"], results: [ {name:"basic", pass:true},
-     {name:"collapses dashes", pass:false, expected:"foo-bar", actual:"foo--bar"} ] }   (timed)
-
-7. FeedbackBuilder appends to iteration record; not green ──▶ iteration n+1 prompt gains:
-   FAILED TYPE CHECK: (none)
-   FAILED TESTS:
-     - "collapses dashes": expected "foo-bar", got "foo--bar"
-   ──▶ LLM call #2 (this is the fix loop; the mock provider scripts exactly this arc)
+```text
+T3 client
+  ├─ GET /.well-known/t3/environment ──> sidecar returns stable descriptor (public)
+  ├─ GET /api/auth/session; exchange scoped bootstrap credential for session
+  ├─ POST /api/auth/websocket-ticket/rpc ──> short-lived socket ticket
+  └─ WS /ws?orchestrationProtocol=2&wsTicket=… ──> scoped T3 RPC
+         │
+         ├─ initial config/probe RPCs ──> sidecar validates version/capabilities
+         ├─ supported agent operation ──> sidecar calls authenticated Worker
+         │                                 POST /agent/run
+         └─ selected provider ID ───────> sidecar resolves config for this run
+                                           │
+                                           └─ Worker builds LlmProvider, runs loop,
+                                              type-checks and executes in QuickJS-WASM
 ```
 
-**LLM JSON contract.** Responses are parsed, not trusted: wrap `JSON.parse` in a guard; on malformed output, feed the parse error back as feedback (iteration is consumed, loop continues). Keep the contract minimal and stable so the mock provider and real providers satisfy it identically:
+The exact RPC operation and payload mapping for a chat/agent turn must be taken from the
+T3 contract version under test, not invented from the Worker REST API. The official client
+unconditionally opens a config subscription and probes the server when creating an RPC
+session, so those startup interactions are an early compatibility gate.
 
-```jsonc
-// request → provider; response ← provider
-{ "explanation": "string",
-  "files": [ { "path": "/src/<name>.ts", "contents": "full file text" } ] }
-```
+### State Management
 
-**Feedback loop shape.** Diagnostics and test results are serialized deterministically (sorted by file/line) so iterations are diffable in the transcript and the mock provider can match on them. Every record carries `{ iteration, prompt, response, files, diagnostics, testResults, timings{llm,typecheck,transpile,sandbox,assert} }`.
+- Persist `environmentId`, label, auth material, and provider config in the sidecar's
+  instance-specific storage. Do not derive identity from Worker isolate state.
+- Keep each Worker request's VFS request-scoped. If a T3 feature needs files across
+  separate calls, the sidecar must own that workspace state and seed each `/agent/shell`
+  call with the current snapshot; do not imply the Worker's `Map` survives requests.
+- Use a separate sidecar data directory and Worker endpoint/configuration for each
+  instance. For a local two-instance demo, run two independent Worker dev processes and
+  two sidecars, each with a different stable Environment ID, label, provider store, and
+  pairing/session state. Verify both are simultaneously listed and route a request to the
+  intended one.
+- Keep the Worker endpoint private to the local sidecar and add a per-instance bridge
+  credential before sending user-selected provider settings. The current Worker routes
+  are not an authentication boundary. Never return credentials through descriptor,
+  provider snapshots, errors, or run transcripts.
 
----
+## Scaling Considerations
 
-## Patterns to Follow
+| Scale | Architecture Adjustments |
+|-------|--------------------------|
+| Local prototype / two instances | Two sidecar processes and two local Worker processes; separate state directories and bridge credentials. No Durable Object is needed for this demonstration. |
+| Multiple concurrent local sessions | Add explicit per-Environment state isolation, bounded queues/timeouts, and tests for overlapping RPC and `/agent/run` calls. Keep provider construction per run. |
+| Remote or multi-user deployment | Revisit the local sidecar trust model, secret storage, durable session/revocation state, tenant isolation, Worker authorization, and Cloudflare persistence. This is outside the current local-only milestone; do not expose the demo bridge publicly as-is. |
 
-| Pattern | What | When | Example snippet |
-|---|---|---|---|
-| **In-memory TS compiler host** | Provide `ts` a Map-based filesystem: implement `readFile`/`fileExists`/`readDirectory`/`getScriptFileNames` from the VFS map and preload lib `.d.ts` as strings, then `ts.createProgram` (or a LanguageService) works with zero disk access. This is exactly the TS Playground / `@typescript/vfs` model: `createSystem(fsMap)` → `createVirtualCompilerHost(system, options, ts)` → `ts.createProgram({ rootNames, options, host })` | Every type-check of generated code in an isolate (no fs). `@typescript/vfs` exists precisely to avoid hand-rolling this; or hand-roll a ~40-line host if avoiding the dep | ```ts import ts from "typescript"; const fsMap = new Map([["/src/slugify.ts", src], ["/lib/lib.es5.d.ts", es5LibText /* bundled string */]]); const host = ts.createCompilerHost(options); host.readFile = (p) => fsMap.get(p) ?? undefined; host.fileExists = (p) => fsMap.has(p); const program = ts.createProgram({ rootNames: ["/src/slugify.ts"], options, host }); ts.getPreEmitDiagnostics(program).map(d => ts.flattenDiagnosticMessageText(d.messageText, "\n"));``` |
-| **Lib `.d.ts` bundled as strings** | The compiler needs `lib.es5.d.ts` etc.; workerd cannot read them from disk at runtime, so embed them (copy into `src/` and `import es5 from "./lib.es5.d.ts?raw"`-style with a bundler rule, or import a generated TS module of string constants) at build time | Provisioning the Typechecker; also the general answer for any file-shaped dependency | `const fsMap = new Map(LIB_FILES.map(([name, text]) => ["/lib/" + name, text]));` where `LIB_FILES` is generated at build from `node_modules/typescript/lib` |
-| **Typechecker & LLMProvider feature seams** | Define narrow interfaces; select impl by env/config at boot; mock is the default so the whole loop runs keyless. This is the TS Playground's own layering: the *sandbox* owns the compiler env, the app above just calls functions | Anywhere an implementation is expected to be swapped (mock→OpenAI, `typescript`→tsc-rs WASM later) | ```ts interface Typechecker { check(files: Map<string,string>): Diagnostic[] } interface LLMProvider { complete(msgs: Message[]): Promise<LLMResult> } const checker: Typechecker = env.TSC_RS === "on" ? new TscRsChecker() : new TsCompilerChecker(LIB_FILES);``` |
-| **QuickJS execution with deadline + limits** | `quickjs-emscripten` supports Cloudflare Workers explicitly. Always set: interrupt handler (CPU/deadline), memory limit, max stack size. `shouldInterruptAfterDeadline(Date.now() + n)` is the one-liner | Every sandbox eval, no exceptions | ```ts const rt = QuickJS.newRuntime(); rt.setMemoryLimit(64 * 1024 * 1024); rt.setMaxStackSize(1024 * 320); let ops = 0; rt.setInterruptHandler(() => ++ops > 5_000_000 || Date.now() > deadline); // counter survives workerd's frozen Date.now(); deadline check helps where clocks advance const vm = rt.newContext(); // ... vm.dispose(); rt.dispose();``` |
-| **Counter-based interrupt under frozen clocks** | workerd freezes `Date.now()` during synchronous execution (anti-Spectre design), so a pure wall-clock deadline may not fire mid-guest-loop. An op-count interrupt handler fires regardless; compute the deadline before eval, and treat the count as the hard backstop | Any synchronous guest execution inside workerd | `rt.setInterruptHandler(() => ++interruptCycles > MAX_OPS);` (per quickjs-emscripten README's own example) |
-| **Console/log capture via host functions** | Guest code has no host access by default ("no host functionality is exposed"); implement `console.log` as a `newFunction` that dumps args into a host array, returned alongside the result | Every sandbox run — logs are agent feedback | ```ts const logs: string[] = []; const log = vm.newFunction("log", (...args) => logs.push(args.map(a => vm.dump(a)).join(" "))); const consoleH = vm.newObject(); vm.setProp(consoleH, "log", log); vm.setProp(vm.global, "console", consoleH); consoleH.dispose(); log.dispose();``` |
-| **Promise pumping (`executePendingJobs`)** | Guest promises don't advance on their own: after resolving a deferred promise (or awaiting a guest promise via `resolvePromise`), call `runtime.executePendingJobs()` to resume guest execution — or you deadlock | Guest harness uses async functions or top-level await | `promise.settled.then(vm.runtime.executePendingJobs);` / `const r = await vm.resolvePromise(handle);` |
-| **Fresh context per iteration + dispose discipline** | New `newContext()` per sandbox run (clean globals, bounded leaks); dispose every handle (use `Scope`/`using`/`.consume()`); `vm.dispose()` throws if handles leaked. In tests, run the `DEBUG_SYNC` variant and `assertNoMemoryAllocated()` | Every iteration; CI | `Scope.withScope(s => { const vm = s.manage(QuickJS.newContext()); ... });` |
-| **WASM imports for workers** | workerd can't fetch/compile WASM from bytes at runtime; copy the QuickJS `.wasm` into `src/`, `import wasmModule from "./quickjs.wasm"` (wrangler treats `.wasm` imports as WebAssembly modules), then `newVariant(base, { wasmModule })` and `newQuickJSWASMModuleFromVariant` | Packaging quickjs-emscripten under wrangler (documented, required) | `import wasm from "./quickjs-wasmfile-release-sync.wasm"; const QJS = await newQuickJSWASMModuleFromVariant(newVariant(RELEASE_SYNC, { wasmModule: wasm }));` |
-| **Structured iteration transcript** | One `RunRecord` per run; one record per iteration with prompt, raw response, files, diagnostics, test results, per-step timings — appended immediately so `GET /agent/run/:id` is always current even if a later step crashes | The whole loop; required for the "why fast type-checking matters" story | `const t = timer(); const diags = checker.check(files); step.ms = t(); iteration.diagnostics = diags; store.update(run.id, run);` |
-| **Fail-fast gate between typecheck and sandbox** | If type diagnostics exist, skip transpile+sandbox and go straight to feedback: cheaper in CPU (sandbox time is real CPU), and error messages from the compiler are higher-signal than runtime failures | Orchestrator loop design | `if (diags.some(d => d.severity === "error")) { feedback = fmt(diags); continue; }` |
+### Scaling Priorities
 
----
+1. **First bottleneck:** native protocol and state semantics, not raw Worker execution
+   throughput. Prove the versioned RPC startup and the one desired workflow before
+   broadening the protocol.
+2. **Second bottleneck:** workspace/provider state lifetime. Add persistence only in the
+   sidecar and preserve the Worker request/VFS bounds.
 
-## Anti-Patterns to Avoid
+## Anti-Patterns
 
-| Name | What | Why bad | Instead |
-|---|---|---|---|
-| **Host eval / `new Function`** | Running generated code with the isolate's own JS engine (`eval`, `new Function`, dynamic `import` of runtime-built strings) | workerd forbids dynamic code evaluation — code must ship as bundled JS/WASM; the whole security posture depends on it (no dynamic code loading; only pre-compiled JS/WASM is accepted) | Transpile TS→JS yourself and execute inside QuickJS-WASM (`quickjs-emscripten` officially supports Cloudflare Workers) |
-| **Assuming the loop fits CPU limits by luck** | Letting LLM→typecheck→sandbox chains run synchronously without measuring | CPU time is the binding constraint: 10 ms/request on free, 30 s default on paid (configurable to 5 min). Exceeding it kills the isolate mid-request (Error 1102). A full `typescript` program build can eat hundreds of ms of CPU alone | Per-step timings everywhere (that's the point of `/typecheck`); keep prototype iterations small; on paid plan raise `limits.cpu_ms` deliberately; keep `maxIterations` low (2–5) |
-| **Unbounded guest execution (no interrupt)** | `evalCode` in QuickJS without interrupt handler / memory / stack limits | A generated `while(true)` wedges the isolate until the platform CPU-kill takes the whole request (and the run) down; memory-hungry guests can push the 128 MB isolate limit | Always: `setInterruptHandler` (counter-based — see frozen-clock note), `setMemoryLimit`, `setMaxStackSize`, plus a wall-clock deadline checked between steps |
-| **Trusting `Date.now()` during guest execution** | Deadline logic that expects the clock to advance while guest code spins | workerd freezes `Date.now()` during synchronous execution (returns time of last I/O) as an anti-Spectre measure — a wall-clock-only deadline never fires mid-loop | Op-count interrupt as the hard backstop; wall-clock checks between steps (after I/O) as soft guidance *(inference from documented frozen-clock rule — medium confidence on the interaction)* |
-| **Assuming filesystem / `ts.sys` access** | Letting the TypeScript compiler (or any dep) read `lib.*.d.ts` or config from disk; calling `fs` paths | workerd exposes **no filesystem API at all** ("No API means no access"); `ts.sys` is disk-backed and will throw or silently miss files | In-memory compiler host with lib files bundled as build-time strings (see Patterns); pass `readFile`/`fileExists` overrides |
-| **Shipping `typescript`/QuickJS assets wrong** | Relying on default WASM loading (`fetch` of URL / `fs.readFile`), shipping all four quickjs variants (~9 MB), or not preloading lib `.d.ts` | Workers can't read files or compile WASM from bytes at runtime; worker bundle cap is 64 MiB with a 1 s startup budget — dead weight and broken loads | Copy the one needed `.wasm` into `src/`, import it directly, use `newVariant(..., { wasmModule })`; use `quickjs-emscripten-core` + a single variant package; generate a lib-files module at build time |
-| **Global mutable state as the store of record** | Treating the module-global run store as durable | Isolates are evicted at any time (resource pressure, suspicious activity, limits) — in-memory state vanishes | Fine for prototype: keep the Map but return 404 + `reason: "isolate_recycled"` for unknown ids; document that production moves to Durable Objects (see Scalability) |
-| **Leaking QuickJS handles** | Forgetting `.dispose()` on contexts/handles between iterations | WASM heap grows monotonically inside a long-lived isolate → 128 MB memory kill (Error 1102), worst: late, under load | `Scope`/`using`/`.consume()` sugar; fresh context per iteration; `DEBUG_SYNC` variant + `assertNoMemoryAllocated()` in tests |
-| **Deadlocking guest promises** | Awaiting a guest promise without pumping jobs | Guest async code only resumes when the host calls `runtime.executePendingJobs()`; skipping it hangs the request until client disconnect | `promise.settled.then(vm.runtime.executePendingJobs)` after every resolve; or `await vm.resolvePromise(handle)` which wraps the pump |
+### Anti-Pattern 1: Treat the Worker's REST API as the T3 Environment protocol
 
----
+**What people do:** Point T3 at `/agent/run` or return an improvised descriptor and assume
+the existing JSON routes are sufficient.
 
-## Scalability Considerations
+**Why it's wrong:** T3 discovers `/.well-known/t3/environment`, expects a separate auth
+contract, and opens an Effect RPC WebSocket at `/ws`.
 
-| Concern | Prototype (now) | Production path |
-|---|---|---|
-| Run state | In-memory `Map` in the isolate; lost on eviction | Durable Object per run: owns run state + transcript, survives isolates, gives a sync/WS point for streaming progress |
-| Long-running loops (many iterations, slow LLM) | Sync HTTP request, bounded by client patience + CPU budget | Cloudflare Queues / Workflows: enqueue run, consumer executes (15 min wall per consumer), status polled via DO |
-| CPU budget | Default 30 s (paid) / 10 ms (free — dev only); measure with `/typecheck` | Raise `cpu_ms` up to 5 min for heavy typecheck; or split iterations across queued invocations |
-| Memory (128 MB/isolate, shared by concurrent requests) | One active run at a time, fresh QuickJS contexts | Limit concurrent runs per isolate (semaphore); stream large transcripts; offload artifacts to R2 |
-| LLM provider | Mock default; OpenAI-compatible via env | Add streaming, retries/backoff, per-provider rate budgets; subrequest limits (10k paid) are ample |
-| Observability | `timings[]` in JSON response | Workers Analytics Engine / Logpush; keep the same step names as metric dimensions |
-| Typechecker | `typescript` JS package (CPU-heavy) | tsc-rs WASM build behind the same `Typechecker` seam — the timings data quantifies the win |
+**Do this instead:** Implement a sidecar adapter against the official versioned contracts
+and verify it with the actual T3 client. Do not claim compatibility from a successful
+`curl` to a Worker route.
 
----
+### Anti-Pattern 2: Reuse isolate IDs or request VFS as durable Environment state
+
+**What people do:** Use `/healthz.instanceId` as the T3 ID, or assume a `/agent/shell`
+session persists after its response.
+
+**Why it's wrong:** Isolate identity may change on restart; shell state is seeded and
+discarded per request.
+
+**Do this instead:** Persist identity and any cross-call workspace snapshots in separate
+sidecar storage.
+
+### Anti-Pattern 3: Enable Node compatibility or claim all T3 capabilities
+
+**What people do:** Pull Node-oriented native server code into `src/`, or advertise
+filesystem/terminal/provider capabilities that the Worker cannot safely implement.
+
+**Why it's wrong:** It contradicts the Worker runtime constraints and the native server
+contract's host-bound behaviors.
+
+**Do this instead:** Keep host functions and persistence outside workerd; expose a tested,
+minimal capability set.
+
+### Anti-Pattern 4: Assume stock T3 “Add provider” means arbitrary API providers
+
+**What people do:** Persist a new driver name and expect T3's provider settings UI to
+render a form for it.
+
+**Why it's wrong:** The current dialog obtains options from the T3 client's bundled
+provider definition list; the Worker's `mock`/OpenAI-compatible LLM seam is not itself a
+registered T3 provider driver.
+
+**Do this instead:** Add a matching T3 client driver/extension (or explicitly use a
+separate sidecar settings UI) and map only supported configuration shapes to Worker
+adapters.
+
+## Integration Points
+
+### External Services
+
+| Service | Integration Pattern | Notes |
+|---------|---------------------|-------|
+| T3 Code client | HTTP descriptor/auth plus `/ws` RPC to the sidecar | Protocol version 2 and its schemas are source-verified; this project has not yet been connected to it. |
+| Local workerd Worker | Sidecar-to-Worker HTTP for `/agent/run`, `/agent/shell`, and optionally `/typecheck` | Add an internal bridge credential; current Worker endpoints are unauthenticated. |
+| LLM APIs | Worker's `LlmProvider` uses outbound `fetch` | Begin with current mock and OpenAI-compatible adapters; add dynamic per-request provider configuration before claiming user-managed providers. |
+
+### Internal Boundaries
+
+| Boundary | Communication | Notes |
+|----------|---------------|-------|
+| T3 client ↔ sidecar | HTTP + Effect JSON RPC over WebSocket | Sidecar implements only the tested protocol subset and declares matching capabilities. |
+| Sidecar ↔ Worker | Authenticated loopback HTTP/JSON | No Node imports, shared mutable VFS, or host filesystem access inside Worker. |
+| Provider UI ↔ sidecar state | T3 provider settings mutation plus matching client driver | Needs a T3 client-side driver or extension; provider credentials must be redacted and scope-checked. |
+| Sidecar ↔ workspace snapshot | Sidecar-owned persistence | Needed only if exposing cross-request project/file semantics; not supplied by the Worker's per-request VFS. |
+
+## Recommended Build Order
+
+1. **Protocol conformance spike:** Pin the T3 client/source version; record the actual
+   descriptor, auth, socket URL/query, and startup RPC sequence using a local test server.
+   Verify the official client rejects a wrong environment ID and a protocol mismatch.
+2. **Two stable descriptors:** Build the sidecar route and persistent ID store. Return
+   truthful labels/platform/version and only minimal capabilities. Start two sidecars with
+   separate state and demonstrate distinct IDs through the T3 connection UI.
+3. **Scoped local authentication:** Implement a supported local pairing/bootstrap path,
+   session exchange, revocation/expiry behavior, and short-lived `rpc` WebSocket tickets.
+   Test unauthorized HTTP, missing/expired ticket, and scope-denied RPC cases. Avoid
+   `unsafe-no-auth` and do not log credentials.
+4. **RPC startup plus one vertical action:** Implement the exact config-subscription and
+   probe methods required by the pinned client, then one agent operation mapped to
+   `/agent/run`. Test RPC serialization, disconnects, deadlines, Worker errors, and both
+   Environment IDs against the actual T3 client.
+5. **Provider management:** Add the T3 client driver/extension for the supported
+   OpenAI-compatible and mock configurations; persist provider-instance mutation in the
+   sidecar, scope-check it, add the authenticated per-run Worker provider-selection path,
+   and prove distinct instances can select distinct providers without leaking secrets.
+6. **Optional workspace semantics:** Only if a T3 feature requires cross-call files, add
+   sidecar snapshots and seed them into each bounded `/agent/shell` request. Do not expand
+   Worker state to pretend it is a persistent filesystem.
 
 ## Sources
 
-| Source | What it grounds | Confidence |
-|---|---|---|
-| Cloudflare Workers Limits docs (developers.cloudflare.com/workers/platform/limits/, updated 2026-10-08) | CPU 10 ms free / 30 s paid default / 5 min max; 128 MB isolate memory; 64 MiB bundle; 1 s startup; no HTTP wall-clock limit; queue consumer 15 min; Error 1102; eviction behavior | High (official, current) |
-| Cloudflare Security Model + How Workers Works docs | V8 isolates; no filesystem API ("No API means no access"); `Date.now()` frozen during execution; no native code — only JS/WASM; isolate eviction ⇒ don't trust global state; anti-Spectre rationale | High (official) |
-| quickjs-emscripten README (github.com/justjake/quickjs-emscripten) | `shouldInterruptAfterDeadline`, `memoryLimitBytes`, `setInterruptHandler` (counter example), `setMemoryLimit`, `setMaxStackSize`, console capture via `newFunction`, `executePendingJobs`/`resolvePromise`, dispose/Scope discipline, DEBUG_SYNC leak testing, Cloudflare Workers support | High (official, matches APIs used) |
-| quickjs-emscripten Cloudflare Workers example README | Required WASM packaging: copy `.wasm` into `src/`, import directly, `newVariant(base, { wasmModule })`; workers "refuse to let us read these files and compile them from bytes" | High (official example) |
-| `@typescript/vfs` README (microsoft/TypeScript-Website) | Map-based virtual TS filesystem: `createSystem(fsMap)` → `createVirtualCompilerHost` → `createProgram`; lib `.d.ts` must be provisioned from node_modules/CDN/bundle; LanguageService diagnostics API | High (official) |
-| TypeScript Playground README (microsoft/TypeScript-Website) | Layering: playground (UI) above TypeScript *sandbox* (compiler env owner) — precedent for compiler-env-as-a-component behind functions | Medium-High (official but positioning-level detail) |
-| workerd forbids host `eval`/`new Function` | Dynamic code evaluation disabled in Workers runtime | Medium-High (documented platform position: only pre-compiled JS/WASM accepted; consistent error observed across workerd deployments; not re-verified in a single fetched page) |
-| Counter-based interrupt needed under frozen `Date.now()` in workerd | Wall-clock deadlines may not fire during synchronous guest execution | Medium (inference from official frozen-clock doc + quickjs counter-interrupt pattern; not benchmarked) |
-| Component decomposition, JSON LLM contract, fail-fast gate, feedback formatting | Design judgment synthesized from the above patterns (Playground layering, vfs, quickjs harness) for this prototype's shape | Design recommendation (n/a) |
+- T3 Code [`packages/contracts/src/environment.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/contracts/src/environment.ts), [`environmentHttp.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/contracts/src/environmentHttp.ts), [`auth.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/contracts/src/auth.ts) — official descriptors and HTTP/auth schemas. **MEDIUM:** official source at a pinned current commit; compatibility not tested here.
+- T3 Code [`apps/server/src/ws.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/apps/server/src/ws.ts), [`apps/server/src/auth/EnvironmentAuth.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/apps/server/src/auth/EnvironmentAuth.ts), and [`docs/internals/environment-auth.md`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/docs/internals/environment-auth.md) — server route, ticket, session, and security model. **MEDIUM:** official source; adapter still requires client verification.
+- T3 Code [`packages/client-runtime/src/rpc/session.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/client-runtime/src/rpc/session.ts), [`packages/client-runtime/src/rpc/protocol.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/client-runtime/src/rpc/protocol.ts), and [`apps/server/src/environment/ServerEnvironment.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/apps/server/src/environment/ServerEnvironment.ts) — client startup, RPC transport, and stable host-side identity. **MEDIUM.**
+- T3 Code [`providerInstance.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/contracts/src/providerInstance.ts), [`rpc.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/packages/contracts/src/rpc.ts), [`RpcAuthorization.ts`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/apps/server/src/auth/RpcAuthorization.ts), and [`AddProviderInstanceDialog.tsx`](https://github.com/pingdotgg/t3code/blob/c6ca6056309904f89b90b6055d797973be0a0939/apps/web/src/components/settings/AddProviderInstanceDialog.tsx) — provider configuration and UI driver registration boundary. **MEDIUM.**
+- Cloudflare [Workers WebSockets](https://developers.cloudflare.com/workers/runtime-apis/websockets/) and [WebSocket server example](https://developers.cloudflare.com/workers/examples/websockets/) — `WebSocketPair`/upgrade transport. **LOW by provider classification;** treat in-Worker transport and local workerd behavior as a required live spike, not a proven integration.
+- Local project [`src/index.ts`](../../src/index.ts), [`src/agent/provider.ts`](../../src/agent/provider.ts), [`src/shell/shell.ts`](../../src/shell/shell.ts), and [`wrangler.jsonc`](../../wrangler.jsonc) — current REST routes, provider seam, per-request VFS, and explicit Node-compatibility opt-out.
+
+---
+*Architecture research for: T3 Environment integration (milestone v12)*
+*Researched: 2026-11-09*
