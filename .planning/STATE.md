@@ -1,8 +1,23 @@
+---
+gsd_state_version: "1.0"
+milestone: v12
+milestone_name: T3 Environment integration
+status: planning
+last_updated: "2026-11-09T07:44:52.400Z"
+last_activity: 2026-11-09
+progress:
+  total_phases: 0
+  completed_phases: 0
+  total_plans: 0
+  completed_plans: 0
+  percent: 0
+---
+
 # State: iso-agents
 
 **Project:** iso-agents — see [PROJECT.md](PROJECT.md)
 **Core value:** The full agent loop — generate → type-check in-isolate → execute in-sandbox → feed errors back → fix — demonstrably runs end-to-end inside workerd, observable via HTTP with per-step timings.
-**Milestone:** v1 (roadmap defined 2026-10-11 — see [ROADMAP.md](ROADMAP.md))
+**Milestone:** v11
 **Last updated:** 2026-10-11 after Phase 1 execution
 
 ## Current Focus
@@ -64,3 +79,10 @@ Binding on planning (source: [research/SUMMARY.md](research/SUMMARY.md)):
 ## Blockers
 
 None.
+
+## Current Position
+
+Phase: Not started (defining requirements)
+Plan: —
+Status: Defining requirements
+Last activity: 2026-11-09 — Milestone v12 started

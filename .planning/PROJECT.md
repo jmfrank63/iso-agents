@@ -16,6 +16,17 @@ The full agent loop — generate → type-check in-isolate → execute in-sandbo
 errors back → fix — must demonstrably run end-to-end inside workerd, observable via HTTP
 with per-step timings.
 
+## Current Milestone: v12 T3 Environment integration
+
+**Goal:** Make the workerd agent available to T3 Code as a native, independently addressable
+environment rather than only as a collection of HTTP tools.
+
+**Target features:**
+- Implement the T3 Environment protocol with only capabilities the workerd-backed runtime
+  can safely provide.
+- Support adding and configuring agent providers through the T3-facing integration.
+- Demonstrate two independently identified workerd-backed environments connected to T3.
+
 ## Requirements
 
 ### Validated
@@ -29,13 +40,11 @@ with per-step timings.
 
 ### Active
 
-- [ ] Worker runs locally under real workerd (`wrangler dev`) and exposes `POST /agent/run`, `GET /healthz`, `GET /agent/run/:id`, `POST /typecheck`
-- [ ] Agent loop iterates: LLM → in-memory VFS write → in-isolate type-check → transpile → QuickJS-WASM sandbox execution → spec assertions → error feedback → retry until green or max iterations
-- [ ] In-isolate type-checking produces real TypeScript diagnostics without touching the host filesystem
-- [ ] Sandbox execution is safe under workerd's no-eval rules (QuickJS compiled to WASM, no host `eval`/`new Function`)
-- [ ] LLM provider is pluggable; deterministic mock provider demos the loop with zero API keys; OpenAI-compatible provider activates via env vars
-- [ ] Per-step timings captured (LLM ms, type-check ms, sandbox ms) and returned; `POST /typecheck` measures in-isolate type-check latency standalone
-- [ ] tsc-rs context documented: where it slots in (native today, no WASM yet), with clean seam (Typechecker interface) for a future drop-in
+- [ ] T3 Code can discover, authenticate to, and connect to a workerd-backed Environment using the native Environment protocol.
+- [ ] T3-facing operations are limited to implemented capabilities; workerd remains the only guest execution runtime and host dynamic evaluation stays prohibited.
+- [ ] Users can add and configure supported LLM providers through the T3 integration, with secrets handled by the existing environment security boundary.
+- [ ] Two distinct workerd-backed Environment instances can connect to T3 at the same time and are distinguishable by stable environment identity.
+- [ ] Automated local verification and a screenshot demonstrate the connected environments and provider-configuration path without requiring paid Cloudflare services.
 
 ### Out of Scope
 
@@ -89,4 +98,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-10-10 after initialization*
+*Last updated: 2026-11-09 for milestone v12*
