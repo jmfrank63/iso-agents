@@ -15,12 +15,11 @@ checks.
 |---|---|
 | Upstream | pingdotgg/ts-rust (MIT — vendored artifact + adapted shim only; see upstream for the license text) |
 | Base pin | `569df525d3adfe55d31f1b027569a51953707480` ("docs(state): followups61 result", depth-1 clone 2026-10-13) |
-| Fork | local branch **`multi-run-incr`** @ commit **`5ada636`** in the spike clone `/tmp/tsrust-spike/ts-rust` — local commit only, not pushed anywhere |
-| Fork diff | 5 files, **+327/-11** vs the pin: NEW `crates/ts_goport/src/program/multirun.rs` (203 lines — `enable()` marks the process a watch process so re-parses become freeable file versions, `install_program_version()` builds the frontend program + makes the program version from CURRENT, `end_run()` releases the version of two runs ago — exactly two versions are ever alive, `MultiRunHost` = the watch-host stat→mtime→cache parse server); `program.rs` (+2, module decl); `execute/execute_tsc.rs` (+11, `install_program` diverts to `multirun::install_program_version`, `perform_compilation` wraps the run's host); `ts_wasm/src/lib.rs` (+~100/-7, `multirun::enable()` before + `multirun::end_run()` after each `command_line`, `install_os_override` guarded by `os_override_installed()`, native 4-sequential-runs test); `ts_wasm/src/host.rs` (+11/-2, generation-stamped mtime test hook). **ABI FROZEN**: `ts_input`/`ts_run`/`ts_output`/`ts_output_len` unchanged; no `ts_reset` needed |
-| Artifact | `src/typecheck-wasm/ts_rust.wasm` — 5,166,826 bytes raw / 2,195,384 gzip (pin artifact was 5,125,434: +0.5%) |
-| sha256 | `5a2d5914f95babd740e9686ae397d3883d98718abe43ee8fb4ee9750c1ba6e2f` |
-| Built with | rustc/cargo 1.99.0 (stable-aarch64-unknown-linux-gnu, rustup minimal profile), target wasm32-wasip1, binaryen wasm-opt 132 (npm `binaryen@132`, local prefix) |
-| Build | `CI=1 bash scripts/wasm/build.sh` in the fork clone (2026-10-13, aarch64 Linux; wasm-opt MUST be on PATH — the first fork build attempt failed exactly there) |
+| Fork | fork branch **`wip/leak-fixes`** @ commit **`29ce79851387d5f7cdde4f63ba27a4e9cd5c37ae`** in the clone `~/src/ts-rust-leak` (fork of jmfrank63/ts-rust): upstream `main` through `91f3d021` (Oct 28 landing, which carries upstream's issue-#99 iterative bind/check frames for long operator chains) + the `multi-run` commits of PR #85 through `6281c42f` + the leak fixes `dee34792`/`235958e1` + the timing benches `239b8b0a` + the run's cached file system `031417a3` + the synthetic wasm clock `29ce7985` |
+| Artifact | `src/typecheck-wasm/ts_rust.wasm` — 6,438,139 bytes raw / 2,646,984 gzip |
+| sha256 | `803205a6911438da01e5bf260ed6f4dafafa201af65c0504831f16ffa8e6ce0d` |
+| Built with | rustc/cargo 1.99.1 (stable-aarch64-unknown-linux-gnu), target wasm32-wasip1, binaryen wasm-opt 132 (npm `binaryen@132`, clone-local prefix) |
+| Build | `CI=1 CARGO_PROFILE_WASM_OPT_LEVEL=s WASM_RUSTFLAGS="-C llvm-args=-inlinehint-threshold=150" bash scripts/wasm/build.sh` in the clone (2026-12-09, aarch64 Linux) — the SPEED profile from build.sh's header (13–18% faster than the default size profile at ~5.2 MB raw; chosen because the 30-line changed-guest run is the binding benchmark). Rebuilt 2026-12-09 from `wip/leak-fixes` @ `29ce7985`; validated `node --test npm/wasm/test/tsc.test.mjs` 17/17 |
 | npm status | **Unpublished; built from source at fork multi-run/5ada636 (base pin 569df52)** — nothing from upstream `npm/wasm` is on the registry |
 
 Fork validation (07-RESEARCH, all four gates): upstream `npm/wasm` suite 14/14 (`node --test
@@ -120,15 +119,25 @@ YOUR artifact.
   128 MB isolate alongside the JS heap. `runTsc` (fresh instance per call) remains in the shim
   as the Phase 6 fresh-instance path — the bench's "wasm (fresh)" leg reproduces exactly those
   semantics via a `TSCHECKER_WASM_RECYCLE_AFTER:1` boot.
+  2026-12-09 (speed-profile artifact `239b8b0a` + `singleThreaded` in the host tsconfig):
+  warm changed-guest ≈ **6–8 ms at 30 lines** / ~28 ms at 300 / ~0.7 s at 3,000
+  (`scripts/verify-scaling.mjs`), an identical re-run replays at ~0 ms.
 
 ## Known limits (documented, not solved — 06-CONTEXT/07-CONTEXT)
 
 - **Stack depth**: the module links a 32 MiB in-linear-memory shadow stack
-  (`-zstack-size=33554432`). With no JSPI in workerd, deep checker recursion can trap the
-  instance; with the held instance the trap ALSO recycles it (recycle-on-throw), and the route
-  returns the structured 500 envelope. Guests in this prototype are small.
+  (`-zstack-size=33554432`). Deep checker recursion over long operator chains
+  walks explicit heap frames since upstream's issue-#99 fix (in upstream main
+  since the 2026-10-28 landing; this artifact includes it): upstream's own
+  tests bind and check 20,000-term `+`/`,`/logical chains on a 1 MiB thread
+  stack, and this artifact served 4,000-term chains in workerd (3,000-term
+  chains: ~0.7 s warm, 2.5x faster than the ts-js checker; the older
+  "overflows at ~depth 600-1200" note applied to the pre-#99 artifact).
+  Native stack is still the ceiling for pathological nesting: a 20,000-deep
+  nested OBJECT type exhausts the host JS stack (RangeError -> the held
+  instance recycles, the route returns the structured 500 envelope).
 - **Sync CPU-bound run**: spike-measured per request in workerd — cold ≈ 0.5–1.2 s, warm held
   ≈ 70–125 ms, instantiate 2–8 ms. Local `wrangler dev` does not enforce CPU limits;
   production would need a paid plan's 30 s ceiling. The prototype is local-only.
-- **Fork is local**: `multi-run-incr` @ `5ada636` exists only in the spike clone — see Rebuild
-  step 3 for the recovery path if `/tmp/tsrust-spike` is gone.
+- **Fork is local**: `wip/leak-fixes` lives in the fork clone `~/src/ts-rust-leak`
+  (pushed to the fork `jmfrank63/ts-rust`); see Rebuild step 3 for the recovery path.

@@ -49,8 +49,8 @@ import type { WasmDiagnostic } from "./mapping";
 // (one instance, many runs), so pretending to still be the pin would be
 // dishonest.
 export const TS_RUST_BASE_PIN = "569df52";
-export const TS_RUST_FORK_BRANCH = "multi-run";
-export const TS_RUST_FORK_COMMIT = "5ada636ae";
+export const TS_RUST_FORK_BRANCH = "wip/leak-fixes";
+export const TS_RUST_FORK_COMMIT = "29ce79851387d5f7cdde4f63ba27a4e9cd5c37ae";
 
 const ENCODER = new TextEncoder();
 const DECODER = new TextDecoder();
@@ -191,8 +191,28 @@ function prepareRun(module: WebAssembly.Module, options: PrepareRunOptions) {
   let exports!: TsRustExports;
   let staged: Uint8Array | undefined;
   let stderrText = "";
-  const u8 = (): Uint8Array => new Uint8Array(memory.buffer);
-  const dv = (): DataView => new DataView(memory.buffer);
+  // The memory views are cached per buffer: ts_run grows the memory, which
+  // detaches the old buffer, and every bridge call would otherwise build a
+  // fresh view (~240 per changed-guest run).
+  let cachedBuffer: ArrayBuffer | undefined;
+  let cachedView: Uint8Array | undefined;
+  const u8 = (): Uint8Array => {
+    if (cachedBuffer !== memory.buffer || cachedView === undefined) {
+      cachedBuffer = memory.buffer;
+      cachedView = new Uint8Array(memory.buffer);
+      cachedDv = undefined; // the shared key moved: dv() rebuilds on demand
+    }
+    return cachedView;
+  };
+  const dv = (): DataView => {
+    if (cachedBuffer !== memory.buffer || cachedDv === undefined) {
+      cachedBuffer = memory.buffer;
+      cachedView = new Uint8Array(memory.buffer);
+      cachedDv = new DataView(memory.buffer);
+    }
+    return cachedDv;
+  };
+  let cachedDv: DataView | undefined;
 
   const envBytes = Object.entries(env)
     .filter(([, v]) => v !== undefined)
@@ -249,7 +269,7 @@ function prepareRun(module: WebAssembly.Module, options: PrepareRunOptions) {
       for (let i = 0; i < iovsLen; i++) {
         const ptr = view.getUint32(iovs + i * 8, true);
         const len = view.getUint32(iovs + i * 8 + 4, true);
-        const chunk = u8().slice(ptr, ptr + len);
+        const chunk = u8().subarray(ptr, ptr + len);
         if (fd === 1) stdout(chunk);
         else {
           stderrText += STDERR_DECODER.decode(chunk, { stream: true });
@@ -290,7 +310,7 @@ function prepareRun(module: WebAssembly.Module, options: PrepareRunOptions) {
     wasi_snapshot_preview1: wasiImports,
     ts_host: {
       fs: (op: number, ptr: number, len: number): number => {
-        const result = fsCall(fs, op, u8().slice(ptr, ptr + len));
+        const result = fsCall(fs, op, u8().subarray(ptr, ptr + len));
         if (result === undefined) return -1;
         if ("error" in result) {
           staged = ENCODER.encode(result.error);

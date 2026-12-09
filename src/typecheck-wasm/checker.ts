@@ -46,7 +46,16 @@ import {
 // checks; only a changed file set re-parses it (a ~100-byte JSON file).
 function projectTsconfig(fileNames: string[]): string {
   return JSON.stringify({
-    compilerOptions: { strict: true, target: "es2022", lib: ["es2022"] },
+    compilerOptions: {
+      strict: true,
+      target: "es2022",
+      lib: ["es2022"],
+      // The wasm host serves runs synchronously on one JS thread; a
+      // single-checker pool skips the 3 idle checkers' setup cost per run
+      // (~2 ms of Checker::new each). Diagnostics are unchanged (same Go
+      // semantics, one deterministic order).
+      singleThreaded: true,
+    },
     files: fileNames,
   });
 }
